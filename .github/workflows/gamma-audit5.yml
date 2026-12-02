@@ -1,0 +1,88 @@
+name: Gamma 601 dual Audit 5
+on:
+  push:
+    branches: [vex/dual-audit5]
+    paths: ['audit5/source.lock']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - name: Restore exact firmware source
+      shell: bash
+      run: |
+        set -eu
+        echo 'c9909bce4de740002784baf872f6e00b27626eb03e9ebcb5883fa2695cc556c0  VEX-Gamma601-Audit4.bundle' | sha256sum -c -
+        git clone -q --no-checkout VEX-Gamma601-Audit4.bundle src
+        git -C src fetch ../audit5/source.bundle refs/heads/vex/dual-audit5
+        git -C src checkout --detach FETCH_HEAD
+        test "$(git -C src rev-parse HEAD)" = "$(cat audit5/source.lock)"
+        git -C src merge-base --is-ancestor fd26427173401e9d0e84b2a02738e98616dd215a HEAD
+        git -C src fsck --no-dangling
+    - uses: actions/setup-node@v6
+      with:
+        node-version: '24.14.0'
+    - name: Build embedded AxeOS
+      working-directory: src/main/http_server/axe-os
+      run: npm ci && npm run build
+    - name: ESP32-S3 production build, sanitizers, disassembly and QEMU
+      run: |
+        mkdir -p evidence
+        docker run --rm -e GITHUB_ACTIONS=true -v "$PWD/src:/src" -v "$PWD/evidence:/evidence" -w /src espressif/idf:v6.0.2 bash -euc '
+          set -o pipefail
+          git config --global --add safe.directory /src
+          idf.py build > /evidence/firmware-build.log 2>&1 || { tail -120 /evidence/firmware-build.log; exit 1; }
+          idf.py size > /evidence/size.txt
+          python tools/check_job_session_codegen.py build > /evidence/hot-path.txt
+          python -m esptool --chip esp32s3 image-info build/esp-miner.bin | tee /evidence/image-info.txt
+          test "$(stat -c %s build/esp-miner.bin)" -le 4194304
+          grep -F "$(cat version.txt)" /evidence/image-info.txt
+          test -f managed_components/espressif__cjson/cJSON/cJSON.c
+          for opt in -O0 -O2; do HOST_TEST_OPT="$opt" bash tools/host-tests/run.sh > "/evidence/host$opt.txt" 2>&1 || { tail -80 "/evidence/host$opt.txt"; exit 1; }; done
+          idf.py -C test-ci -B build-audit -D SDKCONFIG=/src/test-ci/sdkconfig.audit build > /evidence/test-build.log 2>&1 || { tail -100 /evidence/test-build.log; exit 1; }
+          python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa
+          apt-get update -qq && apt-get install -y -qq libslirp0
+          qemu=$(find "${IDF_TOOLS_PATH:-/opt/esp}/tools/qemu-xtensa" -name qemu-system-xtensa -type f | head -1)
+          test -n "$qemu"
+          python tools/audit-tests/run_emulator.py --qemu "$qemu" --build /src/test-ci/build-audit --evidence /evidence | tee /evidence/qemu-summary.txt
+          cp build/esp-miner.bin /evidence/esp-miner.bin
+          cd /evidence && sha256sum esp-miner.bin > ESP-MINER-SHA256.txt
+        '
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: gamma-audit5-evidence
+        path: evidence/
+        if-no-files-found: error
+        retention-days: 7
+  publish:
+    needs: validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        ref: vex/dual-audit5
+    - uses: actions/download-artifact@v4
+      with:
+        name: gamma-audit5-evidence
+        path: evidence
+    - name: Publish only the verified OTA to the same source revision
+      run: |
+        set -eu
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        (cd evidence && sha256sum -c ESP-MINER-SHA256.txt)
+        cp evidence/esp-miner.bin evidence/ESP-MINER-SHA256.txt .
+        mkdir -p audit5/verification
+        cp evidence/image-info.txt evidence/hot-path.txt evidence/size.txt evidence/host-O?.txt evidence/qemu-summary.txt evidence/qemu-uart.log audit5/verification/
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git add esp-miner.bin ESP-MINER-SHA256.txt audit5/verification
+        git commit -m "Publish tested Gamma 601 Audit 5 OTA and verification evidence"
+        git push origin HEAD:refs/heads/vex/dual-audit5
