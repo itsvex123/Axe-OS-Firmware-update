@@ -1,0 +1,503 @@
+From 925fff04719327ecae605213ad22ca04e083d3fe Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 2 Dec 2026 16:18:43 -0700
+Subject: [PATCH 6/7] Preserve colliding SV2 jobs and make share
+ acknowledgments constant-time
+
+---
+ components/stratum_v2/include/sv2_protocol.h |   2 +
+ main/tasks/stratum_v2_task.c                 | 185 +++++++++++--------
+ tools/host-tests/test_failback.py            |  63 ++++++-
+ 3 files changed, 168 insertions(+), 82 deletions(-)
+
+diff --git a/components/stratum_v2/include/sv2_protocol.h b/components/stratum_v2/include/sv2_protocol.h
+index 76dd2ed..328bf11 100644
+--- a/components/stratum_v2/include/sv2_protocol.h
++++ b/components/stratum_v2/include/sv2_protocol.h
+@@ -126,6 +126,8 @@ typedef struct sv2_conn {
+     uint8_t prev_hash[32];
+     uint32_t prev_hash_ntime;
+     uint32_t prev_hash_nbits;
++    uint32_t activation_job_id;
++    uint8_t pending_victim;
+     bool has_prev_hash;
+ 
+     // Extended channel state (zero for standard channels)
+diff --git a/main/tasks/stratum_v2_task.c b/main/tasks/stratum_v2_task.c
+index 6524425..ad9714b 100644
+--- a/main/tasks/stratum_v2_task.c
++++ b/main/tasks/stratum_v2_task.c
+@@ -62,16 +62,21 @@ static esp_err_t stratum_v2_wait_for_clock(void)
+     return ESP_ERR_INVALID_STATE;
+ }
+ 
+-static void stratum_v2_log_connection_error(const char *stage, const char *detail_name,
+-                                           const uint8_t *payload, uint32_t len)
++// Only explicit, recognized configuration refusals skip identical retries.
++// Transport/Noise failures and unknown pool codes retain the normal retry budget.
++static const char *channel_refusal(bool opening, uint32_t requested, const uint8_t *buf, unsigned len,
++                                   bool *config_error, char reason[96])
+ {
+     uint32_t detail;
+-    char error[256];
+-    if (sv2_parse_connection_error(payload, len, &detail, error, sizeof(error)) != 0) {
+-        ESP_LOGW(TAG, "%s.Error: invalid error payload", stage);
+-        return;
+-    }
+-    ESP_LOGW(TAG, "%s.Error: %s (%s=0x%08lx)", stage, error, detail_name, (unsigned long)detail);
++    char code[64];
++    if (sv2_parse_connection_error(buf, len, &detail, code, sizeof(code)) < 0 ||
++        (opening && detail != requested)) return "Malformed or unmatched channel rejection";
++    *config_error = opening ? (!strcmp(code,"invalid-user-identity") || !strcmp(code,"unknown-user") ||
++                               !strcmp(code,"invalid-user") || !strcmp(code,"max-target-out-of-range"))
++                            : ((requested & detail) != 0 || !strcmp(code,"protocol-version-mismatch") ||
++                               !strcmp(code,"unsupported-protocol"));
++    snprintf(reason, 96, "%s: %s", opening ? "OpenMiningChannel" : "SetupConnection", code);
++    return reason;
+ }
+ 
+ // Load authority pubkey from NVS (base58-encoded) into 32-byte buffer.
+@@ -272,18 +277,20 @@ static void snapshot_v2_context(GlobalState *state, const sv2_conn_t *conn, bool
+ 
+ static void stratum_v2_publish_work(GlobalState *state, sv2_conn_t *conn, work_item *item)
+ {
++    uint32_t ntime;
+     if (item->kind == WORK_V2_STANDARD) {
+         sv2_job_t *job = item->data;
+         snapshot_v2_context(state, conn, job->clean_jobs, true, &job->context);
+-        SYSTEM_notify_new_ntime(state, job->ntime);
++        ntime = job->ntime;
+     } else {
+         sv2_ext_job_t *job = item->data;
+         snapshot_v2_context(state, conn, job->clean_jobs, job->version_rolling_allowed, &job->context);
+-        SYSTEM_notify_new_ntime(state, job->ntime);
++        ntime = job->ntime;
+     }
+     queue_enqueue_latest(&state->stratum_queue, item);
+     state->SYSTEM_MODULE.work_received++;
+     conn->has_queued_work = true;
++    SYSTEM_notify_new_ntime(state, ntime);
+ }
+ 
+ static void stratum_v2_deliver_work(GlobalState *state, sv2_conn_t *conn, work_item **staged,
+@@ -477,6 +484,23 @@ void stratum_v2_decode_coinbase(GlobalState *GLOBAL_STATE, const sv2_ext_job_t *
+     free(result);
+ }
+ 
++// At most eight slots, with the usual ID modulo slot checked first. ID low
++// bits are not unique. Reuse an exact match before evicting any other job.
++static int pending_slot(sv2_conn_t *c, uint32_t id, bool extended, bool insert)
++{
++    unsigned base = id % SV2_PENDING_JOBS_SIZE;
++    int empty = -1;
++    for (unsigned i = 0; i < SV2_PENDING_JOBS_SIZE; ++i) {
++        unsigned n = (base + i) % SV2_PENDING_JOBS_SIZE;
++        bool used = extended ? c->ext_pending_jobs[n] != NULL : c->pending_jobs[n].valid;
++        if (!used) { if (empty < 0) empty = n; }
++        else if ((extended ? c->ext_pending_jobs[n]->job_id : c->pending_jobs[n].job_id) == id) return (int)n;
++    }
++    if (!insert) return -1;
++    if (empty >= 0) return empty;
++    return c->pending_victim++ % SV2_PENDING_JOBS_SIZE;
++}
++
+ // Handle NewExtendedMiningJob message
+ static void stratum_v2_handle_new_extended_mining_job(GlobalState *GLOBAL_STATE, sv2_conn_t *conn,
+                                                        const uint8_t *payload, uint32_t len, work_item **staged, int64_t received_us)
+@@ -492,14 +516,14 @@ static void stratum_v2_handle_new_extended_mining_job(GlobalState *GLOBAL_STATE,
+         return;
+     }
+ 
+-    ESP_LOGI(TAG, "New extended mining job: id=%lu, version=%08lx, merkle_branches=%d, "
++    ESP_LOGD(TAG, "New extended mining job: id=%lu, version=%08lx, merkle_branches=%d, "
+              "coinbase_prefix=%u, coinbase_suffix=%u, future=%s",
+              job->job_id, job->version, job->merkle_path_count,
+              job->coinbase_prefix_len, job->coinbase_suffix_len,
+              job->ntime > 0 ? "no" : "yes");
+ 
+     sv2_bind_job_extranonce(conn, job);
+-    int slot = job->job_id % SV2_PENDING_JOBS_SIZE;
++    int slot = job->ntime && conn->has_prev_hash ? -1 : pending_slot(conn, job->job_id, true, true);
+ 
+     if (job->ntime > 0) {
+         // Has min_ntime — this is a current job
+@@ -540,10 +564,10 @@ static void stratum_v2_handle_new_mining_job(GlobalState *GLOBAL_STATE, sv2_conn
+     }
+     if (conn->channel_type != SV2_CHANNEL_STANDARD || !sv2_channel_matches(conn, channel_id, false)) return;
+ 
+-    ESP_LOGI(TAG, "New mining job: id=%lu, version=%08lx, future=%s",
++    ESP_LOGD(TAG, "New mining job: id=%lu, version=%08lx, future=%s",
+              job_id, version, has_min_ntime ? "no" : "yes");
+ 
+-    int slot = job_id % SV2_PENDING_JOBS_SIZE;
++    int slot = has_min_ntime && conn->has_prev_hash ? -1 : pending_slot(conn, job_id, false, true);
+ 
+     if (has_min_ntime) {
+         if (conn->has_prev_hash) {
+@@ -590,7 +614,12 @@ static void stratum_v2_handle_set_new_prev_hash(GlobalState *GLOBAL_STATE, sv2_c
+         ESP_LOGW(TAG, "Invalid timestamp or target in SetNewPrevHash; ignoring");
+         return;
+     }
+-    ESP_LOGI(TAG, "New prev_hash: job_id=%lu, ntime=%lu, nbits=%08lx", job_id, min_ntime, nbits);
++    if (conn->has_prev_hash && conn->activation_job_id == job_id &&
++        conn->prev_hash_nbits == nbits && conn->prev_hash_ntime == min_ntime &&
++        !memcmp(conn->prev_hash, prev_hash, sizeof(prev_hash)) && active_job_id_seen(conn, job_id)) return;
++    conn->activation_job_id = job_id;
++    conn->has_queued_work = false;
++    ESP_LOGD(TAG, "New prev_hash: job_id=%lu, ntime=%lu, nbits=%08lx", job_id, min_ntime, nbits);
+ 
+     if (!staged) {
+         stratum_v1_transport_guard_lock(&GLOBAL_STATE->v2_transport_guard);
+@@ -603,9 +632,10 @@ static void stratum_v2_handle_set_new_prev_hash(GlobalState *GLOBAL_STATE, sv2_c
+     memcpy(conn->prev_hash, prev_hash, 32);
+     conn->prev_hash_ntime = min_ntime;
+     conn->prev_hash_nbits = nbits;
+-    int slot = job_id % SV2_PENDING_JOBS_SIZE;
+-    const bool standard_match = conn->pending_jobs[slot].valid && conn->pending_jobs[slot].job_id == job_id;
+-    const bool extended_match = conn->ext_pending_jobs[slot] && conn->ext_pending_jobs[slot]->job_id == job_id;
++    bool extended = conn->channel_type == SV2_CHANNEL_EXTENDED;
++    int slot = pending_slot(conn, job_id, extended, false);
++    const bool standard_match = !extended && slot >= 0;
++    const bool extended_match = extended && slot >= 0;
+     conn->has_prev_hash = !staged || standard_match || extended_match;
+ 
+     // Resolve standard channel pending jobs
+@@ -711,30 +741,24 @@ static void stratum_v2_destroy_transport(esp_transport_handle_t transport)
+     esp_transport_destroy(transport);
+ }
+ 
++static esp_transport_handle_t v2_new_transport(void *unused)
++{
++    (void)unused;
++    return esp_transport_tcp_init();
++}
++
+ static esp_transport_handle_t stratum_v2_connect(const PoolConfig *pool)
+ {
+-    stratum_connection_info_t addr;
+-    if (!pool->url || !pool->url[0] || stratum_socket_resolve(pool->url, pool->port, &addr) != ESP_OK) {
+-        ESP_LOGW(TAG, "SV2 pool address unavailable");
+-        return NULL;
+-    }
+-    esp_transport_handle_t transport = esp_transport_tcp_init();
+-    if (!transport) return NULL;
+-    if (esp_transport_connect(transport, addr.host_ip, pool->port, TRANSPORT_TIMEOUT_MS) != ESP_OK) {
+-        ESP_LOGW(TAG, "TCP connect failed to %s:%u (%s)", pool->url, pool->port, addr.host_ip);
+-        stratum_v2_destroy_transport(transport);
+-        return NULL;
+-    }
+-    stratum_socket_set_options(transport);
+-    return transport;
++    return stratum_socket_connect_pool(pool->url, pool->port, TRANSPORT_TIMEOUT_MS, v2_new_transport, NULL, NULL);
+ }
+ 
+ // The same negotiation is used for ordinary connections and standby probes.
+ // It only edits the private connection. The caller publishes it afterwards.
+ static const char *stratum_v2_open_channel(const GlobalState *state, const PoolConfig *pool,
+                                            sv2_conn_t *conn, sv2_noise_ctx_t *noise,
+-                                           esp_transport_handle_t transport, uint8_t *buf)
++                                           esp_transport_handle_t transport, uint8_t *buf, bool *config_error, char reason[96])
+ {
++    *config_error = false;
+     const uint32_t channel_request_id = 1;
+     const uint16_t min_extranonce = 2;
+     const bool extended = conn->channel_type == SV2_CHANNEL_EXTENDED;
+@@ -754,15 +778,17 @@ static const char *stratum_v2_open_channel(const GlobalState *state, const PoolC
+     sv2_parse_frame_header(hdr_buf, &hdr);
+     if (hdr.extension_type || hdr.msg_type != SV2_MSG_SETUP_CONNECTION_SUCCESS) {
+         if (!hdr.extension_type && hdr.msg_type == SV2_MSG_SETUP_CONNECTION_ERROR)
+-            stratum_v2_log_connection_error("SetupConnection", "flags", buf, payload_len);
++            return channel_refusal(false, extended ? 0 : SV2_SETUP_CLIENT_REQUIRES_STANDARD_JOBS, buf, payload_len, config_error, reason);
+         return "Pool rejected config";
+     }
+     uint16_t version;
+     uint32_t flags;
+     if (sv2_parse_setup_connection_success(buf, payload_len, &version, &flags) != 0)
+         return "Invalid SetupConnection reply";
+-    if (!sv2_setup_accepts_channel(version, flags, conn->channel_type))
++    if (!sv2_setup_accepts_channel(version, flags, conn->channel_type)) {
++        *config_error = true;
+         return version == 2 ? "Pool requires Extended" : "Unsupported version";
++    }
+     conn->fixed_version = (flags & SV2_SETUP_SERVER_REQUIRES_FIXED_VERSION) != 0;
+ 
+     len = extended ? sv2_build_open_extended_mining_channel(buf, SV2_MAX_FRAME_SIZE,
+@@ -779,7 +805,7 @@ static const char *stratum_v2_open_channel(const GlobalState *state, const PoolC
+                                       : SV2_MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS;
+     if (hdr.extension_type || hdr.msg_type != expected) {
+         if (!hdr.extension_type && hdr.msg_type == SV2_MSG_OPEN_MINING_CHANNEL_ERROR)
+-            stratum_v2_log_connection_error("OpenMiningChannel", "request ID", buf, payload_len);
++            return channel_refusal(true, channel_request_id, buf, payload_len, config_error, reason);
+         return "Pool rejected miner";
+     }
+ 
+@@ -853,7 +879,8 @@ static stratum_v2_prepared_t *stratum_v2_prepare(GlobalState *state, bool use_fa
+         goto failed;
+ 
+     p->conn->channel_type = sv2_select_channel_type(state, use_fallback);
+-    const char *error = stratum_v2_open_channel(state, pool, p->conn, p->noise, p->transport, p->buffer);
++    bool config_error; char reason[96];
++    const char *error = stratum_v2_open_channel(state, pool, p->conn, p->noise, p->transport, p->buffer, &config_error, reason);
+     if (error) {
+         ESP_LOGW(TAG, "SV2 probe: %s", error);
+         goto failed;
+@@ -963,6 +990,7 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
+             uint8_t authority[32];
+             const bool key_configured = pool->sv2_authority_pubkey && pool->sv2_authority_pubkey[0];
+             const bool verify = stratum_v2_load_authority_pubkey(GLOBAL_STATE, authority, use_fallback);
++            bool config_error = false; char reason[96];
+             const char *error = NULL;
+             if (!verify && (key_configured || pool->sv2_require_auth)) {
+                 error = key_configured ? "Invalid authority key" : "Missing authority key";
+@@ -1002,11 +1030,12 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
+             if (!noise_ctx || sv2_noise_handshake(noise_ctx, transport, verify ? authority : NULL) != 0)
+                 error = "Noise handshake failed";
+             else
+-                error = stratum_v2_open_channel(GLOBAL_STATE, pool, conn, noise_ctx, transport, recv_buf);
++                error = stratum_v2_open_channel(GLOBAL_STATE, pool, conn, noise_ctx, transport, recv_buf, &config_error, reason);
+             if (error) {
+                 ESP_LOGW(TAG, "SV2: %s", error);
+                 snprintf(GLOBAL_STATE->SYSTEM_MODULE.pool_connection_info,
+                          sizeof(GLOBAL_STATE->SYSTEM_MODULE.pool_connection_info), "SV2: %s", error);
++                if (config_error) { stratum_v2_reset_connection(GLOBAL_STATE); break; }
+                 stratum_v2_close_connection(GLOBAL_STATE);
+                 retry_attempts++;
+                 continue;
+@@ -1041,54 +1070,62 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
+ 
+             if (!stratum_v2_dispatch_work(GLOBAL_STATE, conn, &hdr, recv_buf, NULL)) switch (hdr.msg_type) {
+                 case SV2_MSG_SUBMIT_SHARES_SUCCESS: {
++                    uint32_t channel_id, seq, count;
++                    if (hdr.extension_type != SV2_CHANNEL_MSG_FLAG ||
++                        sv2_parse_submit_shares_success(recv_buf, hdr.msg_length, &channel_id, &seq, &count) != 0) break;
++                    int64_t now = esp_timer_get_time();
++                    bool accepted = false;
++                    float ms = -1;
+                     stratum_v1_transport_guard_lock(&GLOBAL_STATE->v2_transport_guard);
+-                    uint32_t channel_id, last_sequence_number, accepted_count;
+-                    if (sv2_parse_submit_shares_success(recv_buf, hdr.msg_length, &channel_id, &last_sequence_number, &accepted_count) == 0 &&
+-                        channel_id == conn->channel_id && last_sequence_number < conn->sequence_number &&
+-                        (!conn->success_ack_seen || last_sequence_number > conn->last_success_ack) &&
+-                        accepted_count <= conn->sequence_number - conn->resolved_shares) {
+-                        // Measure against the share acknowledged by last_sequence_number — the
+-                        // most recent share in the ack, giving the cleanest available round trip.
+-                        // accepted_count is surfaced separately so the UI can flag batch acks,
+-                        // where the elapsed time also includes the pool's batching window.
+-                        int slot = last_sequence_number % SV2_SUBMIT_TIMING_SLOTS;
+-                        int64_t submit_time_us = stratum_v2_submit_time_us[slot];
+-                        if (submit_time_us > 0 && stratum_v2_submit_ids[slot] == last_sequence_number) {
+-                            float response_time_ms = (float)(esp_timer_get_time() - submit_time_us) / 1000.0f;
+-                            ESP_LOGI(TAG, "Shares accepted: %lu (%.1f ms)", accepted_count, response_time_ms);
+-                            GLOBAL_STATE->SYSTEM_MODULE.response_time = response_time_ms;
+-                            GLOBAL_STATE->SYSTEM_MODULE.response_share_batch = (uint16_t)accepted_count;
++                    if (channel_id == conn->channel_id && seq < conn->sequence_number &&
++                        (!conn->success_ack_seen || seq > conn->last_success_ack) && count && count <= seq + 1 &&
++                        count <= conn->sequence_number - conn->resolved_shares) {
++                        int slot = seq % SV2_SUBMIT_TIMING_SLOTS;
++                        int64_t stamp = stratum_v2_submit_time_us[slot];
++                        if (stamp > 0 && now >= stamp && stratum_v2_submit_ids[slot] == seq) {
++                            ms = (float)(now - stamp) / 1000.0f;
+                             stratum_v2_submit_time_us[slot] = 0;
+-                        } else {
+-                            ESP_LOGI(TAG, "Shares accepted: %lu", accepted_count);
+-                        }
+-                        for (uint32_t i = 0; i < accepted_count; i++) {
+-                            SYSTEM_notify_accepted_share(GLOBAL_STATE);
+                         }
+-                        conn->success_ack_seen = true; conn->last_success_ack = last_sequence_number;
+-                        conn->resolved_shares += accepted_count;
++                        conn->success_ack_seen = true;
++                        conn->last_success_ack = seq;
++                        conn->resolved_shares += count;
+                         stratum_v2_update_pending_shares(GLOBAL_STATE);
++                        accepted = true;
+                     }
+                     stratum_v1_transport_guard_unlock(&GLOBAL_STATE->v2_transport_guard);
++                    if (accepted) {
++                        GLOBAL_STATE->SYSTEM_MODULE.shares_accepted += count;
++                        if (ms >= 0) {
++                            GLOBAL_STATE->SYSTEM_MODULE.response_share_batch = count > UINT16_MAX ? UINT16_MAX : (uint16_t)count;
++                            GLOBAL_STATE->SYSTEM_MODULE.response_time = ms;
++                            ESP_LOGD(TAG, "Shares accepted: %lu (%.1f ms)", (unsigned long)count, ms);
++                        }
++                    }
+                     break;
+                 }
+-
+                 case SV2_MSG_SUBMIT_SHARES_ERROR: {
+-                    stratum_v1_transport_guard_lock(&GLOBAL_STATE->v2_transport_guard);
+-                    uint32_t channel_id, seq_num;
++                    uint32_t channel_id, seq;
+                     char error_code[64];
+-                    if (sv2_parse_submit_shares_error(recv_buf, hdr.msg_length,
+-                                                      &channel_id, &seq_num,
+-                                                      error_code, sizeof(error_code)) == 0 && channel_id == conn->channel_id &&
+-                        seq_num < conn->sequence_number && conn->resolved_shares < conn->sequence_number &&
+-                        stratum_v2_submit_ids[seq_num % SV2_SUBMIT_TIMING_SLOTS] == seq_num && !stratum_v2_error_seen[seq_num % SV2_SUBMIT_TIMING_SLOTS]) {
+-                        ESP_LOGW(TAG, "Share rejected: %s", error_code);
+-                        SYSTEM_notify_rejected_share(GLOBAL_STATE, error_code);
+-                        stratum_v2_error_seen[seq_num % SV2_SUBMIT_TIMING_SLOTS] = true;
++                    if (hdr.extension_type != SV2_CHANNEL_MSG_FLAG ||
++                        sv2_parse_submit_shares_error(recv_buf, hdr.msg_length, &channel_id, &seq,
++                                                      error_code, sizeof(error_code)) != 0) break;
++                    bool rejected = false;
++                    stratum_v1_transport_guard_lock(&GLOBAL_STATE->v2_transport_guard);
++                    int slot = seq % SV2_SUBMIT_TIMING_SLOTS;
++                    if (channel_id == conn->channel_id && seq < conn->sequence_number &&
++                        conn->resolved_shares < conn->sequence_number &&
++                        (!conn->success_ack_seen || seq != conn->last_success_ack) &&
++                        stratum_v2_submit_ids[slot] == seq && !stratum_v2_error_seen[slot]) {
++                        stratum_v2_error_seen[slot] = true;
+                         conn->resolved_shares++;
+                         stratum_v2_update_pending_shares(GLOBAL_STATE);
++                        rejected = true;
+                     }
+                     stratum_v1_transport_guard_unlock(&GLOBAL_STATE->v2_transport_guard);
++                    if (rejected) {
++                        SYSTEM_notify_rejected_share(GLOBAL_STATE, error_code);
++                        ESP_LOGW(TAG, "Share rejected: %s", error_code);
++                    }
+                     break;
+                 }
+ 
+@@ -1096,6 +1133,10 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
+                     ESP_LOGW(TAG, "Unknown SV2 message type: 0x%02x (len=%lu)", hdr.msg_type, hdr.msg_length);
+                     break;
+             }
++            // An unknown activation invalidated the old tip. ACKs, targets or
++            // keepalives alone must not extend the replacement-work deadline.
++            if (!conn->has_queued_work && !work_gate.deadline_us)
++                work_gate = stratum_work_gate_start(esp_timer_get_time(), true);
+             if (work_gate.deadline_us && conn->has_queued_work) {
+                 work_gate.work_queued = true;
+                 if (stratum_work_gate_qualify(&work_gate)) {
+diff --git a/tools/host-tests/test_failback.py b/tools/host-tests/test_failback.py
+index c552eeb..ebe549a 100644
+--- a/tools/host-tests/test_failback.py
++++ b/tools/host-tests/test_failback.py
+@@ -9,7 +9,7 @@ source = (root / "main/tasks/stratum_v2_task.c").read_text()
+ start = source.index("#define MAX_RETRY_ATTEMPTS")
+ # Keep the firmware task except for the unrelated web dashboard decoder.
+ body = source[start:source.index("// Decode coinbase from extended job")] + source[
+-    source.index("// Handle NewExtendedMiningJob message"):
++    source.index("// At most eight slots"):
+ ]
+ prefix = r'''
+ #include <assert.h>
+@@ -50,7 +50,7 @@ typedef struct {
+     struct {
+         PoolConfig pools[2]; bool is_using_fallback;
+         uint16_t primary_pool_index, secondary_pool_index, shares_pending, response_share_batch;
+-        unsigned work_received; float response_time; char pool_connection_info[255];
++        unsigned work_received; uint64_t shares_accepted; float response_time; char pool_connection_info[255];
+     } SYSTEM_MODULE;
+ } GlobalState;
+ typedef struct { GlobalState *state; TaskHandle_t coordinator; bool use_fallback; } stratum_v2_probe_args_t;
+@@ -61,7 +61,8 @@ static size_t frame_count, frame_pos;
+ static unsigned opens, closes, destroys, noise_frees, handshake_count, queue_clears, published;
+ static unsigned success, fail, exited, notified, activated, clock_starts, accepted, rejected;
+ static bool stop, live_wifi, clock_ready, handshake_ok, key_ok, notify_to_adopt, exhaust_sets_stop;
+-static int64_t ticks, time_per_frame;
++static int64_t ticks, time_per_frame, last_deadline;
++static void (*receive_hook)(void);
+ static esp_transport_handle_t last_transport;
+ static sv2_noise_ctx_t *last_noise;
+ static void quiet_log(const char *tag, const char *fmt, ...) {(void)tag;(void)fmt;}
+@@ -88,13 +89,12 @@ static bool b58tobin(void *out, size_t *size, const char *s, size_t len)
+ }
+ static bool double_sha256_bin_checked(const void *b, size_t n, uint8_t *result)
+ { assert(b&&n==34);memset(result,0,32);return true; }
+-static int stratum_socket_resolve(const char *url, uint16_t port, stratum_connection_info_t *out)
+-{assert(url&&port);strcpy(out->host_ip,"127.0.0.1");return ESP_OK;}
+-static void stratum_socket_set_options(esp_transport_handle_t t) {assert(t);}
++
+ static esp_transport_handle_t esp_transport_tcp_init(void)
+ { opens++;last_transport=malloc(1);return last_transport;}
+-static int esp_transport_connect(esp_transport_handle_t t,const char *ip,int port,int timeout)
+-{ assert(t==last_transport&&ip&&port&&timeout);return ESP_OK; }
++static esp_transport_handle_t stratum_socket_connect_pool(const char *url,uint16_t port,int ms,
++     esp_transport_handle_t(*create)(void*),void*ctx,int *family)
++{ assert(url&&port&&ms==5000); if(family)*family=AF_INET6; return create(ctx); }
+ static int esp_transport_get_socket(esp_transport_handle_t t) { assert(t);return -1;}
+ static void esp_transport_close(esp_transport_handle_t t) {assert(t);closes++;}
+ static void esp_transport_destroy(esp_transport_handle_t t) {assert(t);destroys++;free(t);}
+@@ -120,6 +120,8 @@ static int sv2_noise_recv(sv2_noise_ctx_t *n,esp_transport_handle_t t,uint8_t *h
+                           uint8_t *buf,int cap,int *len,int64_t deadline)
+ {
+     assert(n==last_noise&&t==last_transport&&cap==8192);
++    if(receive_hook){ void(*fn)(void)=receive_hook;receive_hook=NULL;fn();}
++    last_deadline=deadline;
+     if (frame_pos==frame_count) {
+         ticks=deadline?deadline:ticks+100;
+         if (exhaust_sets_stop) stop=true;
+@@ -148,7 +150,7 @@ static void stratum_v1_transport_guard_retire(guard_t*g)
+ {if(g->transport){esp_transport_close(g->transport);esp_transport_destroy(g->transport);g->transport=NULL;}}
+ static void SYSTEM_clean_jobs_queue(GlobalState *g) {queue_clears++;queue_clear(&g->stratum_queue);}
+ static void SYSTEM_notify_new_ntime(GlobalState *g,uint32_t n) {(void)g;assert(n);}
+-static void SYSTEM_notify_accepted_share(GlobalState *g) {(void)g;accepted++;}
++
+ static void SYSTEM_notify_rejected_share(GlobalState *g,const char *reason) {(void)g;assert(reason);rejected++;}
+ static void protocol_coordinator_notify_success(void) {success++;}
+ static void protocol_coordinator_notify_failure(void) {fail++;}
+@@ -196,7 +198,7 @@ static void init(GlobalState *g,bool ext)
+     frame_count=frame_pos=opens=closes=destroys=noise_frees=handshake_count=published=queue_clears=0;
+     success=fail=exited=clock_starts=notified=activated=accepted=rejected=0;
+     stop=exhaust_sets_stop=notify_to_adopt=false;live_wifi=clock_ready=key_ok=handshake_ok=true;
+-    ticks=1;time_per_frame=100;
++    ticks=1;time_per_frame=100;last_deadline=0;receive_hook=NULL;
+ }
+ static void teardown(GlobalState *g)
+ {
+@@ -205,8 +207,49 @@ static void teardown(GlobalState *g)
+     pthread_cond_destroy(&g->stratum_queue.not_empty);pthread_cond_destroy(&g->stratum_queue.not_full);
+     pthread_mutex_destroy(&g->stratum_queue.lock);
+ }
++static GlobalState *active_fixture;
++static void seed_submits(void)
++{
++    GlobalState*g=active_fixture;assert(g->sv2_conn);
++    for(unsigned i=0;i<11;i++)assert(stratum_v2_submit_job_share(g,g->v2_transport_guard.generation,
++        false,42,i,1700000000,0x20000000,NULL,0)==0);
++}
++static void ack(unsigned seq,unsigned count,unsigned flags)
++{
++    Frame*f=frame(SV2_MSG_SUBMIT_SHARES_SUCCESS,flags,20);
++    u32(f->buf,11);u32(f->buf+4,seq);u32(f->buf+8,count);
++}
+ int main(void)
+ {
++    for (unsigned ext=0;ext<2;ext++){
++        GlobalState g={0};init(&g,ext);setup(ext,1,4);
++        for(unsigned id=42;id<42+8*8;id+=8)future(ext,id,11);
++        activate_job(12,42,0x1d00ffff);
++        stratum_v2_prepared_t*p=stratum_v2_prepare(&g,false);assert(p&&p->work);
++        assert(active_job_id_seen(p->conn,42));
++        activate_job(12,42,0x1d00ffff); // replay cannot invalidate the working chip
++        if(!ext){
++            ack(9,10,SV2_CHANNEL_MSG_FLAG);ack(9,10,SV2_CHANNEL_MSG_FLAG);
++            ack(10,99,SV2_CHANNEL_MSG_FLAG);ack(10,1,0);
++            for(unsigned i=0;i<2;i++){Frame*f=frame(SV2_MSG_SUBMIT_SHARES_ERROR,SV2_CHANNEL_MSG_FLAG,10);
++                u32(f->buf,11);u32(f->buf+4,10);f->buf[8]=1;f->buf[9]='x';}
++            active_fixture=&g;receive_hook=seed_submits;
++        }
++        activate_job(12,999,0x1d00ffff); // missing future job; control traffic alone is not recovery
++        frame(99,0,0);
++        exhaust_sets_stop=true;stratum_v2_run(&g,p);
++        assert(last_deadline>0 && queue_clears==2 && g.SYSTEM_MODULE.work_received==1);
++        if(!ext)assert(g.SYSTEM_MODULE.shares_accepted==10 && rejected==1 && g.SYSTEM_MODULE.response_share_batch==10);
++        teardown(&g);
++    }
++    for(unsigned cfg=0;cfg<3;cfg++){
++        bool permanent=false;char why[96];uint8_t buf[64]={0};
++        const char *code=cfg==0?"invalid-user-identity":cfg==1?"server-busy":"invalid-user-identity";
++        u32(buf,cfg==2?7:1);buf[4]=strlen(code);memcpy(buf+5,code,buf[4]);
++        const char *r=channel_refusal(true,1,buf,5+buf[4],&permanent,why);
++        assert(r&&permanent==(cfg==0));if(cfg!=2)assert(strstr(r,code));
++    }
++    puts("PASS SV2: all eight colliding future IDs, duplicate and unknown activations, passive deadline, batched/replayed/error ACKs, explicit versus transient refusals");
+     for (unsigned mode=0;mode<12;mode++) {
+         bool ext=mode==1||mode==8||mode==11;
+         GlobalState g={0};init(&g,ext);
+-- 
+2.56.1
+

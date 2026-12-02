@@ -44,7 +44,7 @@ jobs:
           grep -F "$(cat version.txt)" /evidence/image-info.txt
           test -f managed_components/espressif__cjson/cJSON/cJSON.c
           for opt in -O0 -O2; do HOST_TEST_OPT="$opt" bash tools/host-tests/run.sh > "/evidence/host$opt.txt" 2>&1 || { tail -80 "/evidence/host$opt.txt"; exit 1; }; done
-          idf.py -C test-ci -B build-audit -D SDKCONFIG=/src/test-ci/sdkconfig.audit build > /evidence/test-build.log 2>&1 || { tail -100 /evidence/test-build.log; exit 1; }
+          (cd test-ci && idf.py -B /src/test-ci/build-audit -D SDKCONFIG=/src/test-ci/sdkconfig.audit build) > /evidence/test-build.log 2>&1 || { tail -100 /evidence/test-build.log; exit 1; }
           python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa
           apt-get update -qq && apt-get install -y -qq libslirp0
           qemu=$(find "${IDF_TOOLS_PATH:-/opt/esp}/tools/qemu-xtensa" -name qemu-system-xtensa -type f | head -1)
@@ -78,6 +78,12 @@ jobs:
         set -eu
         test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
         (cd evidence && sha256sum -c ESP-MINER-SHA256.txt)
+        git clone -q --no-checkout VEX-Gamma601-Audit4.bundle "$RUNNER_TEMP/gamma-source"
+        git -C "$RUNNER_TEMP/gamma-source" fetch "$GITHUB_WORKSPACE/audit5/source.bundle" refs/heads/vex/dual-audit5
+        test "$(git -C "$RUNNER_TEMP/gamma-source" rev-parse FETCH_HEAD)" = "$(cat audit5/source.lock)"
+        git -C "$RUNNER_TEMP/gamma-source" archive --prefix=firmware/ FETCH_HEAD | tar -x
+        git add -f firmware/
+        test "$(git write-tree --prefix=firmware/)" = "$(git -C "$RUNNER_TEMP/gamma-source" rev-parse 'FETCH_HEAD^{tree}')"
         cp evidence/esp-miner.bin evidence/ESP-MINER-SHA256.txt .
         mkdir -p audit5/verification
         cp evidence/image-info.txt evidence/hot-path.txt evidence/size.txt evidence/host-O?.txt evidence/qemu-summary.txt evidence/qemu-uart.log audit5/verification/

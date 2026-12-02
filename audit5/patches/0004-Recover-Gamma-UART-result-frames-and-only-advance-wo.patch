@@ -1,0 +1,419 @@
+From 393b19a7929a288b27e16da96baed6909aca2c8e Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 2 Dec 2026 16:18:43 -0700
+Subject: [PATCH 4/7] Recover Gamma UART result frames and only advance work
+ after a complete UART write
+
+---
+ components/asic/CMakeLists.txt        |  1 +
+ components/asic/asic.c                |  9 ++---
+ components/asic/bm1370.c              | 31 ++++++++++------
+ components/asic/bm1370_rx.c           | 34 ++++++++++++++++++
+ components/asic/include/asic.h        |  2 +-
+ components/asic/include/bm1370.h      |  2 +-
+ components/asic/include/bm1370_rx.h   |  5 +++
+ main/tasks/create_jobs_task.c         |  9 ++---
+ tools/audit-tests/generate_final.py   |  2 +-
+ tools/audit-tests/job_generation.c    |  5 ++-
+ tools/host-tests/test_gamma_tx.py     | 51 +++++++++++++++++++++++++++
+ tools/host-tests/test_uart_recovery.c | 36 +++++++++++++++++++
+ tools/host-tests/uart-stubs/esp_err.h |  2 ++
+ 13 files changed, 162 insertions(+), 27 deletions(-)
+ create mode 100644 components/asic/bm1370_rx.c
+ create mode 100644 components/asic/include/bm1370_rx.h
+ create mode 100644 tools/host-tests/test_gamma_tx.py
+ create mode 100644 tools/host-tests/test_uart_recovery.c
+ create mode 100644 tools/host-tests/uart-stubs/esp_err.h
+
+diff --git a/components/asic/CMakeLists.txt b/components/asic/CMakeLists.txt
+index 0a962b4..8084a7c 100644
+--- a/components/asic/CMakeLists.txt
++++ b/components/asic/CMakeLists.txt
+@@ -2,6 +2,7 @@ idf_component_register(
+ SRCS 
+     "bm1373.c"
+     "bm1370.c"
++    "bm1370_rx.c"
+     "bm1368.c"
+     "bm1366.c"
+     "bm1397.c"
+diff --git a/components/asic/asic.c b/components/asic/asic.c
+index 6aebec0..6772302 100644
+--- a/components/asic/asic.c
++++ b/components/asic/asic.c
+@@ -71,7 +71,7 @@ int ASIC_set_max_baud(GlobalState * GLOBAL_STATE)
+     return 0;
+ }
+ 
+-void ASIC_send_work(GlobalState * GLOBAL_STATE, bm_job * next_job)
++bool ASIC_send_work(GlobalState * GLOBAL_STATE, bm_job * next_job)
+ {
+     static uint32_t sequence; // single job producer
+     if (++sequence == 0) ++sequence;
+@@ -87,15 +87,16 @@ void ASIC_send_work(GlobalState * GLOBAL_STATE, bm_job * next_job)
+             BM1368_send_work(GLOBAL_STATE, next_job);
+             break;
+         case BM1370:
+-            BM1370_send_work(GLOBAL_STATE, next_job);
+-            break;
++            return BM1370_send_work(GLOBAL_STATE, next_job);
+         case BM1373:
+             BM1373_send_work(GLOBAL_STATE, next_job);
+             break;
+         default:
+             ESP_LOGE(TAG, "Unknown ASIC id %d — cannot send work", GLOBAL_STATE->DEVICE_CONFIG.family.asic.id);
+-            break;
++            free_bm_job(next_job);
++            return false;
+     }
++    return true;
+ }
+ 
+ void ASIC_set_version_mask(GlobalState * GLOBAL_STATE, uint32_t mask)
+diff --git a/components/asic/bm1370.c b/components/asic/bm1370.c
+index e70f058..c75f401 100644
+--- a/components/asic/bm1370.c
++++ b/components/asic/bm1370.c
+@@ -1,3 +1,4 @@
++#include "bm1370_rx.h"
+ #include "bm1370.h"
+ 
+ #include "crc.h"
+@@ -75,6 +76,7 @@ typedef struct __attribute__((__packed__))
+     uint8_t                 : 2;      // 10:6-7
+     uint8_t is_job_response : 1;      // 10:8
+ } bm1370_asic_result_t;
++_Static_assert(sizeof(bm1370_asic_result_t) == BM1370_RX_SIZE, "BM1370 frame size");
+ 
+ static const char * TAG = "bm1370";
+ 
+@@ -82,7 +84,7 @@ static task_result result;
+ 
+ static int address_interval;
+ 
+-static void _send_BM1370(uint8_t header, const uint8_t * data, uint8_t data_len, bool debug);
++static bool _send_BM1370(uint8_t header, const uint8_t * data, uint8_t data_len, bool debug);
+ 
+ static void BM1370_write_clock_delay_ctrl(uint8_t chip_addr, uint8_t header)
+ {
+@@ -105,14 +107,14 @@ static void BM1370_write_io_driver_strength(uint8_t chip_addr, uint8_t header, u
+ /// @param header
+ /// @param data
+ /// @param len
+-static void _send_BM1370(uint8_t header, const uint8_t * data, uint8_t data_len, bool debug)
++static bool _send_BM1370(uint8_t header, const uint8_t * data, uint8_t data_len, bool debug)
+ {
+     packet_type_t packet_type = (header & TYPE_JOB) ? JOB_PACKET : CMD_PACKET;
+-    const uint8_t total_length = (packet_type == JOB_PACKET) ? (data_len + 6) : (data_len + 5);
++    const unsigned total_length = (packet_type == JOB_PACKET) ? (data_len + 6) : (data_len + 5);
+ 
+     if (total_length > 128) {
+-        ESP_LOGE(TAG, "Packet length %d exceeds maximum buffer size", total_length);
+-        return;
++        ESP_LOGE(TAG, "Packet length %u exceeds maximum buffer size", total_length);
++        return false;
+     }
+ 
+     uint8_t buf[128];
+@@ -140,9 +142,10 @@ static void _send_BM1370(uint8_t header, const uint8_t * data, uint8_t data_len,
+     }
+ 
+     // send serial data
+-    if (SERIAL_send(buf, total_length, debug) == 0) {
+-        ESP_LOGE(TAG, "Failed to send data to BM1370");
+-    }
++    int written = SERIAL_send(buf, (int)total_length, debug);
++    if (written == (int)total_length) return true;
++    ESP_LOGE(TAG, "BM1370 UART accepted %d/%u bytes", written, total_length);
++    return false;
+ }
+ 
+ static void _send_chain_inactive(void)
+@@ -347,7 +350,7 @@ int BM1370_set_max_baud(void)
+ 
+ static uint8_t id = 0;
+ 
+-void BM1370_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
++bool BM1370_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
+ {
+     BM1370_job job;
+     id = (id + 24) % 128;
+@@ -377,7 +380,13 @@ void BM1370_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
+     ESP_LOGI(TAG, "⁠​‌‌​​​‌​​‌‌​‌​​‌​‌‌‌​‌​​​‌‌​​​​‌​‌‌‌‌​​​​‌‌​​‌​‌⁠Send Job: %02X", job.job_id);
+     #endif
+ 
+-    _send_BM1370((TYPE_JOB | GROUP_SINGLE | CMD_WRITE), (uint8_t *)&job, sizeof(BM1370_job), BM1370_DEBUG_WORK);
++    if (_send_BM1370(TYPE_JOB | GROUP_SINGLE | CMD_WRITE, (uint8_t *)&job, sizeof(job), BM1370_DEBUG_WORK)) return true;
++    // The slot owns this allocation and will free it on reuse. Ignore results
++    // for an incomplete packet and let the dispatcher retry unconsumed work.
++    pthread_mutex_lock(&GLOBAL_STATE->valid_jobs_lock);
++    GLOBAL_STATE->valid_jobs[job.job_id] = 0;
++    pthread_mutex_unlock(&GLOBAL_STATE->valid_jobs_lock);
++    return false;
+ }
+ 
+ task_result * BM1370_process_work(GlobalState * GLOBAL_STATE)
+@@ -386,7 +395,7 @@ task_result * BM1370_process_work(GlobalState * GLOBAL_STATE)
+ 
+     memset(&result, 0, sizeof(task_result));
+ 
+-    if (receive_work((uint8_t *)&asic_result, sizeof(asic_result), &result.timestamp_us) == ESP_FAIL) {
++    if (!bm1370_read_result((uint8_t *)&asic_result, &result.timestamp_us)) {
+         return NULL;
+     }
+     
+diff --git a/components/asic/bm1370_rx.c b/components/asic/bm1370_rx.c
+new file mode 100644
+index 0000000..261f7e0
+--- /dev/null
++++ b/components/asic/bm1370_rx.c
+@@ -0,0 +1,34 @@
++#include "bm1370_rx.h"
++#include "serial.h"
++#include "crc.h"
++#include "esp_timer.h"
++#include <string.h>
++
++// The first read and CRC are the entire healthy path. On a framing fault,
++// keep a plausible prefix; never flush the FIFO behind the damaged frame.
++bool bm1370_read_result(uint8_t b[BM1370_RX_SIZE], uint64_t *timestamp)
++{
++    const int size = BM1370_RX_SIZE;
++    int n = SERIAL_rx(b, size, 10000);
++    int64_t now = esp_timer_get_time();
++    int64_t deadline = now + 100000;
++    for (unsigned reads = 0; n > 0 && n <= size; ++reads) {
++        if (n == size && b[0] == 0xaa && b[1] == 0x55 && crc5(b + 2, size - 2) == 0) {
++            *timestamp = now;
++            return true;
++        }
++        if (reads == 3 || now >= deadline) break;
++        // A short initial read may already start with the real preamble.
++        int i = n == size ? 1 : 0;
++        for (; i < n; ++i)
++            if (b[i] == 0xaa && (i + 1 == n || b[i + 1] == 0x55)) break;
++        if (i == n) break; // Leave all unread data for the next call.
++        n -= i;
++        if (i) memmove(b, b + i, n);
++        int bytes = SERIAL_rx(b + n, size - n, (uint16_t)((deadline - now + 999) / 1000));
++        if (bytes <= 0 || bytes > size - n) break;
++        n += bytes;
++        now = esp_timer_get_time();
++    }
++    return false;
++}
+diff --git a/components/asic/include/asic.h b/components/asic/include/asic.h
+index b794f30..3e8e893 100644
+--- a/components/asic/include/asic.h
++++ b/components/asic/include/asic.h
+@@ -16,7 +16,7 @@ typedef struct {
+ uint8_t ASIC_init(GlobalState * GLOBAL_STATE);
+ task_result * ASIC_process_work(GlobalState * GLOBAL_STATE);
+ int ASIC_set_max_baud(GlobalState * GLOBAL_STATE);
+-void ASIC_send_work(GlobalState * GLOBAL_STATE, bm_job * next_job);
++bool ASIC_send_work(GlobalState * GLOBAL_STATE, bm_job * next_job);
+ void ASIC_set_version_mask(GlobalState * GLOBAL_STATE, uint32_t mask);
+ void ASIC_set_frequency(GlobalState * GLOBAL_STATE);
+ void ASIC_set_nonce_space(GlobalState * GLOBAL_STATE);
+diff --git a/components/asic/include/bm1370.h b/components/asic/include/bm1370.h
+index 4d321b6..c2d7fc7 100644
+--- a/components/asic/include/bm1370.h
++++ b/components/asic/include/bm1370.h
+@@ -24,7 +24,7 @@ typedef struct __attribute__((__packed__))
+ } BM1370_job;
+ 
+ uint8_t BM1370_init(GlobalState * GLOBAL_STATE);
+-void BM1370_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job);
++bool BM1370_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job);
+ void BM1370_set_version_mask(uint32_t version_mask);
+ int BM1370_set_max_baud(void);
+ float BM1370_send_hash_frequency(float frequency);
+diff --git a/components/asic/include/bm1370_rx.h b/components/asic/include/bm1370_rx.h
+new file mode 100644
+index 0000000..961a855
+--- /dev/null
++++ b/components/asic/include/bm1370_rx.h
+@@ -0,0 +1,5 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++enum { BM1370_RX_SIZE = 11 };
++bool bm1370_read_result(uint8_t frame[BM1370_RX_SIZE], uint64_t *timestamp);
+diff --git a/main/tasks/create_jobs_task.c b/main/tasks/create_jobs_task.c
+index 0eb1a3e..503c5d1 100644
+--- a/main/tasks/create_jobs_task.c
++++ b/main/tasks/create_jobs_task.c
+@@ -204,8 +204,7 @@ static bool generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
+         return false;
+     }
+ 
+-    ASIC_send_work(GLOBAL_STATE, next_job);
+-    return true;
++    return ASIC_send_work(GLOBAL_STATE, next_job);
+ }
+ 
+ // Construct bm_job directly from SV2 fields (no coinbase/merkle computation needed).
+@@ -261,8 +260,7 @@ static bool generate_work_sv2(GlobalState *GLOBAL_STATE, sv2_job_t *sv2_job, dou
+         return false;
+     }
+ 
+-    ASIC_send_work(GLOBAL_STATE, next_job);
+-    return true;
++    return ASIC_send_work(GLOBAL_STATE, next_job);
+ }
+ 
+ // Extended channel work generation: compute coinbase hash from prefix+extranonce+suffix,
+@@ -356,6 +354,5 @@ static bool generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *ext_
+         return false;
+     }
+ 
+-    ASIC_send_work(GLOBAL_STATE, next_job);
+-    return true;
++    return ASIC_send_work(GLOBAL_STATE, next_job);
+ }
+diff --git a/tools/audit-tests/generate_final.py b/tools/audit-tests/generate_final.py
+index dccdaae..359cfec 100644
+--- a/tools/audit-tests/generate_final.py
++++ b/tools/audit-tests/generate_final.py
+@@ -72,7 +72,7 @@ typedef struct { bool ASIC_initalized; struct{bool is_active;}SELF_TEST_MODULE;
+ static int allocations,fail_allocation,sends;static bm_job *sent;
+ static void*job_malloc(size_t n){return ++allocations==fail_allocation?NULL:malloc(n);}
+ static char*job_strdup(const char*s){char*p=job_malloc(strlen(s)+1);if(p)strcpy(p,s);return p;}
+-static void ASIC_send_work(GlobalState*g,bm_job*j){(void)g;sends++;sent=j;}
++static bool ASIC_send_work(GlobalState*g,bm_job*j){(void)g;sends++;sent=j;return true;}
+ int esp_transport_close(esp_transport_handle_t t){(void)t;return 0;}
+ int esp_transport_destroy(esp_transport_handle_t t){(void)t;return 0;}
+ int esp_transport_get_socket(esp_transport_handle_t t){(void)t;return -1;}
+diff --git a/tools/audit-tests/job_generation.c b/tools/audit-tests/job_generation.c
+index 5e6273f..b7e1f5f 100644
+--- a/tools/audit-tests/job_generation.c
++++ b/tools/audit-tests/job_generation.c
+@@ -18,7 +18,7 @@ typedef struct { bool ASIC_initalized; struct{bool is_active;}SELF_TEST_MODULE;
+ static int allocations,fail_allocation,sends;static bm_job *sent;
+ static void*job_malloc(size_t n){return ++allocations==fail_allocation?NULL:malloc(n);}
+ static char*job_strdup(const char*s){char*p=job_malloc(strlen(s)+1);if(p)strcpy(p,s);return p;}
+-static void ASIC_send_work(GlobalState*g,bm_job*j){(void)g;sends++;sent=j;}
++static bool ASIC_send_work(GlobalState*g,bm_job*j){(void)g;sends++;sent=j;return true;}
+ int esp_transport_close(esp_transport_handle_t t){(void)t;return 0;}
+ int esp_transport_destroy(esp_transport_handle_t t){(void)t;return 0;}
+ int esp_transport_get_socket(esp_transport_handle_t t){(void)t;return -1;}
+@@ -88,8 +88,7 @@ static bool generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
+         return false;
+     }
+ 
+-    ASIC_send_work(GLOBAL_STATE, next_job);
+-    return true;
++    return ASIC_send_work(GLOBAL_STATE, next_job);
+ }int main(void){GlobalState g={0};esp_transport_handle_t transport=NULL;stratum_v1_transport_guard_init(&g.v1_transport_guard,&transport);stratum_v1_transport_guard_lock(&g.v1_transport_guard);stratum_v1_transport_guard_publish_locked(&g.v1_transport_guard,(void*)1);uint32_t epoch=g.v1_transport_guard.generation;stratum_v1_transport_guard_unlock(&g.v1_transport_guard);mining_notify n={.extranonce_snapshot="ab",.extranonce_2_len=4,.pool_difficulty=512,.work_version_mask=0x1fffe000,.job_id="job1",.prev_block_hash="0000000000000000000000000000000000000000000000000000000000000000",.coinbase_1="01",.coinbase_2="cd",.version=0x20000000,.target=0x1d00ffff,.ntime=123};uint8_t target[32];assert(mining_target_from_difficulty(n.pool_difficulty,target));
+  g.DEVICE_CONFIG.family.asic.id=BM1370;generate_work(&g,&n,0,epoch,target);assert(!crypto_call&&!allocations&&!sends);
+  g.ASIC_initalized=true;generate_work(&g,&n,0,epoch,target);assert(sends==1&&sent&&sent->num_midstates==0&&sent->pool_diff==512&&sent->version_mask==n.work_version_mask&&sent->v1_connection_generation==epoch);uint8_t h[32],ordered[32];assert(calculate_coinbase_tx_hash("01","cd","ab","00000000",h));reverse_32bit_words(h,ordered);assert(!memcmp(sent->merkle_root,ordered,32));free_bm_job(sent);sent=NULL;
+diff --git a/tools/host-tests/test_gamma_tx.py b/tools/host-tests/test_gamma_tx.py
+new file mode 100644
+index 0000000..d3a794a
+--- /dev/null
++++ b/tools/host-tests/test_gamma_tx.py
+@@ -0,0 +1,51 @@
++"""Compile the production BM1370 packet writer and slot-handling code with a failing UART."""
++from pathlib import Path
++import os, subprocess, tempfile
++r=Path(__file__).resolve().parents[2]
++s=(r/'components/asic/bm1370.c').read_text()
++writer=s[s.index('static bool _send_BM1370(',s.index('/// @brief')):s.index('static void _send_chain_inactive')]
++job=s[s.index('static uint8_t id = 0;'):s.index('task_result * BM1370_process_work')]
++hdr=(r/'components/asic/include/bm1370.h').read_text()
++packed=hdr[hdr.index('typedef struct __attribute__'):hdr.index('uint8_t BM1370_init')]
++prefix=r'''
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <pthread.h>
++#include "crc.h"
++#define ESP_LOGE(...) ((void)0)
++#define BM1370_DEBUG_JOBS 0
++#define BM1370_DEBUG_WORK false
++#define TYPE_JOB 0x20
++#define GROUP_SINGLE 0
++#define CMD_WRITE 1
++typedef enum {JOB_PACKET,CMD_PACKET}packet_type_t;
++typedef struct {uint8_t merkle_root[32],prev_block_hash[32];uint32_t starting_nonce,target,ntime,version;}bm_job;
++typedef struct{struct {bm_job *active_jobs[128];}ASIC_TASK_MODULE;int valid_jobs[128];pthread_mutex_t valid_jobs_lock;}GlobalState;
++static int return_bytes, last_len, frees;
++static int SERIAL_send(uint8_t *p,int len,bool debug){
++    assert(!debug && p[0]==0x55 && p[1]==0xaa);last_len=len;
++    if(p[2]&TYPE_JOB){uint16_t crc=crc16_false(p+2,len-4);assert(p[len-2]==crc/256&&p[len-1]==crc%256);}
++    return return_bytes;
++}
++static void free_bm_job(bm_job*j){free(j);frees++;}
++'''
++cases=r'''
++int main(void){
++ GlobalState g={.valid_jobs_lock=PTHREAD_MUTEX_INITIALIZER};
++ for(int i=0;i<80;i++){
++     bm_job*j=calloc(1,sizeof(*j));assert(j);return_bytes=i%4==0?-1:i%4==1?0:i%4==2?17:(int)sizeof(BM1370_job)+6;
++     bool ok=BM1370_send_work(&g,j);assert(ok==(i%4==3));
++     assert(last_len==sizeof(BM1370_job)+6&&g.valid_jobs[id]==ok&&g.ASIC_TASK_MODULE.active_jobs[id]==j);
++ }
++ for(int i=0;i<128;i++)if(g.ASIC_TASK_MODULE.active_jobs[i])free_bm_job(g.ASIC_TASK_MODULE.active_jobs[i]);
++ assert(frees==80);puts("PASS Gamma TX: complete/short/zero/negative writes, packet CRC, slot validity and ownership across 80 sends");
++}
++'''
++with tempfile.TemporaryDirectory() as d:
++ p=Path(d);(p/'test.c').write_text(prefix+packed+writer+job+cases)
++ subprocess.run(['gcc',os.environ.get('HOST_TEST_OPT','-O0'),'-std=gnu11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-pthread','-Icomponents/asic/include',str(p/'test.c'),'components/asic/crc.c','-o',str(p/'test')],cwd=r,check=True)
++ subprocess.run([str(p/'test')],check=True)
+diff --git a/tools/host-tests/test_uart_recovery.c b/tools/host-tests/test_uart_recovery.c
+new file mode 100644
+index 0000000..d14850b
+--- /dev/null
++++ b/tools/host-tests/test_uart_recovery.c
+@@ -0,0 +1,36 @@
++#include "bm1370_rx.h"
++#include "crc.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static uint8_t wire[128]; static int used,pos,chunk,calls; static int64_t clock_us;
++int64_t esp_timer_get_time(void) {return clock_us;}
++int16_t SERIAL_rx(uint8_t *out,uint16_t n,uint16_t timeout) {
++    assert(timeout>0 && n<=BM1370_RX_SIZE); ++calls; clock_us+=200;
++    int avail=used-pos;
++    if(chunk && calls==1 && n>chunk)n=chunk;
++    if(n>avail)n=avail;
++    memcpy(out,wire+pos,n);pos+=n;return n;
++}
++static void make(uint8_t *b,unsigned id) {
++    for(int i=0;i<11;i++)b[i]=i+id;
++    b[0]=0xaa;b[1]=0x55;
++    for(int v=0;v<32;v++){b[10]=v|0x80;if(!crc5(b+2,9))return;}assert(0);
++}
++int main(void) {
++    uint8_t a[11],b[11],out[11];make(a,0x10);make(b,0x30);uint64_t stamp=0;
++    for(int mode=0;mode<3;mode++)for(int n=0;n<=11;n++) {
++        used=pos=calls=chunk=0;clock_us=1;
++        if(mode==0){memset(wire,0x77,n);used=n;}
++        if(mode==1){chunk=n;}
++        if(mode==2){memcpy(wire,a,11);wire[10]^=1;used=11;memset(wire+used,0x44,n);used+=n;}
++        memcpy(wire+used,a,11);memcpy(wire+used+11,b,11);used+=22;
++        int got=0;
++        for(int k=0;k<6 && pos<used;k++)if(bm1370_read_result(out,&stamp)){
++            assert(!memcmp(out,got?b:a,11));got++;
++            if(!mode&&!n)assert(calls==got);
++        }
++        assert(got==2 && stamp>0);
++    }
++    puts("PASS BM1370 UART: both valid frames survive CRC errors, all byte offsets and split first reads; aligned frames use one read each");
++}
+diff --git a/tools/host-tests/uart-stubs/esp_err.h b/tools/host-tests/uart-stubs/esp_err.h
+new file mode 100644
+index 0000000..8277f2b
+--- /dev/null
++++ b/tools/host-tests/uart-stubs/esp_err.h
+@@ -0,0 +1,2 @@
++#pragma once
++typedef int esp_err_t;
+-- 
+2.56.1
+

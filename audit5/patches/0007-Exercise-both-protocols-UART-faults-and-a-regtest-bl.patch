@@ -1,0 +1,109 @@
+From 97be8cbd8a68ed4537da67fed94966a200b7d4bf Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 2 Dec 2026 16:18:43 -0700
+Subject: [PATCH 7/7] Exercise both protocols, UART faults and a regtest block
+ before publishing Audit 5
+
+---
+ components/stratum/test/test_final_audit.c | 36 ++++++++++++++++++++++
+ tools/audit-tests/run_emulator.py          |  2 +-
+ tools/host-tests/run.sh                    |  7 ++++-
+ version.txt                                |  2 +-
+ 4 files changed, 44 insertions(+), 3 deletions(-)
+
+diff --git a/components/stratum/test/test_final_audit.c b/components/stratum/test/test_final_audit.c
+index 0a7697f..b328df3 100644
+--- a/components/stratum/test/test_final_audit.c
++++ b/components/stratum/test/test_final_audit.c
+@@ -133,3 +133,39 @@ TEST_CASE("Latency histogram separates median from a slow tail", "[vex-cumulativ
+     TEST_ASSERT_TRUE(fresh_work_percentile_upper_us(&stats, 50) == 128);
+     TEST_ASSERT_TRUE(fresh_work_percentile_upper_us(&stats, 99) == 3000);
+ }
++
++#include "mining_target.h"
++TEST_CASE("regtest genesis is detected by the Gamma result hash and exact network target", "[candidate]")
++{
++    bm_job job={.version=1,.ntime=1296688602,.target=0x207fffff};
++    const uint8_t merkle[32]={0x3b,0xa3,0xed,0xfd,0x7a,0x7b,0x12,0xb2,0x7a,0xc7,0x2c,0x3e,0x67,0x76,0x8f,0x61,0x7f,0xc8,0x1b,0xc3,0x88,0x8a,0x51,0x32,0x3a,0x9f,0xb8,0xaa,0x4b,0x1e,0x5e,0x4a};
++    const uint8_t expected[32]={0x6,0x22,0x6e,0x46,0x11,0x1a,0xb,0x59,0xca,0xaf,0x12,0x60,0x43,0xeb,0x5b,0xbf,0x28,0xc3,0x4f,0x3a,0x5e,0x33,0x2a,0x1f,0xc7,0xb2,0xb7,0x3c,0xf1,0x88,0x91,0xf};
++    uint8_t hash[32],target[32];
++    reverse_32bit_words(merkle,job.merkle_root);
++    TEST_ASSERT_TRUE(test_nonce_hash(&job,2,1,hash));
++    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected,hash,32);
++    TEST_ASSERT_TRUE(mining_target_from_compact(job.target,target));
++    TEST_ASSERT_TRUE(mining_hash_meets_target(hash,target));
++    TEST_ASSERT_TRUE(mining_target_from_compact(0x1d00ffff,target));
++    TEST_ASSERT_FALSE(mining_hash_meets_target(hash,target));
++}
++TEST_CASE("voluntary retirement cannot truncate a frame or reuse a retired control session", "[handoff]")
++{
++    stratum_v1_transport_guard_t g;
++    esp_transport_handle_t live=NULL, t=esp_transport_tcp_init();
++    TEST_ASSERT_NOT_NULL(t);
++    stratum_v1_transport_guard_init(&g,&live);
++    stratum_v1_transport_guard_lock(&g);
++    stratum_v1_transport_guard_publish_locked(&g,t);
++    uint32_t session=g.generation;
++    uint32_t epoch=stratum_v1_transport_guard_advance_work_locked(&g);
++    stratum_v1_transport_guard_unlock(&g);
++    TEST_ASSERT_EQUAL_PTR(t,stratum_v1_transport_guard_acquire_session(&g,session));
++    TEST_ASSERT_FALSE(stratum_v1_transport_guard_seal_idle(&g));
++    stratum_v1_transport_guard_release(&g);
++    TEST_ASSERT_TRUE(stratum_v1_transport_guard_seal_idle(&g));
++    TEST_ASSERT_FALSE(stratum_v1_transport_guard_job_matches(&g,epoch));
++    TEST_ASSERT_NULL(stratum_v1_transport_guard_acquire_session(&g,session));
++    stratum_v1_transport_guard_retire(&g);
++    pthread_cond_destroy(&g.senders_drained);pthread_mutex_destroy(&g.lock);
++}
+diff --git a/tools/audit-tests/run_emulator.py b/tools/audit-tests/run_emulator.py
+index 255ae93..16448bd 100644
+--- a/tools/audit-tests/run_emulator.py
++++ b/tools/audit-tests/run_emulator.py
+@@ -14,7 +14,7 @@ with (a.evidence/'qemu-launch.log').open('w') as log:
+   while time.monotonic()<deadline:
+    s=uart.read_text(errors='replace');m=re.search(r'(\d+) Tests (\d+) Failures (\d+) Ignored',s)
+    if m and 'Returned from app_main' in s:
+-    assert int(m[1])>=93 and m[2]=='0' and m[3]=='0';assert 'abort()' not in s and 'Guru Meditation' not in s;assert 'fresh' in s.lower();print('PASS',m.group(0),'; clean app_main return; emulator stopped by runner.');break
++    assert int(m[1])>=99 and m[2]=='0' and m[3]=='0';assert 'abort()' not in s and 'Guru Meditation' not in s;assert 'fresh' in s.lower();print('PASS',m.group(0),'; clean app_main return; emulator stopped by runner.');break
+    if proc.poll() is not None:raise RuntimeError('Early emulator exit: '+s[-2000:])
+    time.sleep(.1)
+   else:raise RuntimeError('No successful test summary/return: '+s[-1000:])
+diff --git a/tools/host-tests/run.sh b/tools/host-tests/run.sh
+index a64e478..d138cc2 100644
+--- a/tools/host-tests/run.sh
++++ b/tools/host-tests/run.sh
+@@ -7,6 +7,10 @@ trap 'rm -rf "$build_dir"' EXIT
+ # undefined-behavior checks remain enabled.
+ export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
+ flags=("${HOST_TEST_OPT:--O0}" -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -pthread -Itools/host-tests/stubs)
++gcc -Itools/host-tests/socket-stubs "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_socket.c tools/host-tests/test_pool_addresses.c -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo -o "$build_dir/pool_addresses"
++"$build_dir/pool_addresses"
++gcc "${flags[@]}" -Itools/host-tests/uart-stubs -Icomponents/asic/include components/asic/bm1370_rx.c components/asic/crc.c tools/host-tests/test_uart_recovery.c -o "$build_dir/uart"
++"$build_dir/uart"
+ gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_write.c tools/host-tests/test_stratum_write.c -o "$build_dir/write"
+ "$build_dir/write"
+ gcc "${flags[@]}" -Imain main/work_queue.c tools/host-tests/test_work_queue.c -Wl,--wrap=clock_gettime -Wl,--wrap=pthread_cond_timedwait -o "$build_dir/queue"
+@@ -28,7 +32,7 @@ gcc -Itools/host-tests/monitor-stubs "${flags[@]}" -Imain/tasks main/tasks/hashr
+ gcc "${flags[@]}" -Imain -Imain/tasks main/work_queue.c tools/host-tests/test_fresh_work.c -o "$build_dir/fresh"
+ "$build_dir/fresh"
+ gcc -Itools/host-tests/share-stubs "${flags[@]}" -Icomponents/stratum/include -Imain -Imain/tasks \
+-  components/stratum/stratum_format.c main/tasks/share_sender.c tools/host-tests/test_share_sender.c -o "$build_dir/share_sender"
++  components/stratum/stratum_format.c components/stratum/mining_target.c main/tasks/share_sender.c tools/host-tests/test_share_sender.c -o "$build_dir/share_sender"
+ "$build_dir/share_sender"
+ python3 tools/host-tests/test_r2.py
+ python3 tools/host-tests/test_pool_settings.py
+@@ -40,3 +44,4 @@ python3 tools/host-tests/test_checkpoints.py
+ if [ -n "${VEX_CJSON_DIR:-}" ] || [ -f managed_components/espressif__cjson/cJSON/cJSON.c ]; then
+     python3 tools/host-tests/test_v1_handoff.py
+ fi
++python3 tools/host-tests/test_gamma_tx.py
+diff --git a/version.txt b/version.txt
+index 0d61dbc..d8dd1ad 100644
+--- a/version.txt
++++ b/version.txt
+@@ -1 +1 @@
+-v2.15.4-vex-mod-dual-audit4
++v2.15.4-vex-mod-dual-audit5
+-- 
+2.56.1
+

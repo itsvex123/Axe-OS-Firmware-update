@@ -1,20 +1,16 @@
-# Axe-OS Firmware Update
+# Gamma 601 · VEX dual Audit 5
 
-Verified ESP-Miner **v2.15.4-vex-mod-dual-audit4** for the Bitaxe Gamma 601 (BM1370, ESP32-S3).
+Experimental ESP-Miner v2.15.4 for the Bitaxe Gamma 601 (BM1370), with Stratum V1 and SV2 Standard/Extended support. The known-good [Audit 4 binary and checksum](https://github.com/itsvex123/Axe-OS-Firmware-update/tree/1d4c16bd16f68ea4314b091bd6257868e69896b4) remain available.
 
-| File | Purpose |
-| --- | --- |
-| [esp-miner.bin](esp-miner.bin) | Exact AxeOS OTA application image |
-| [ESP-MINER-SHA256.txt](ESP-MINER-SHA256.txt) | SHA-256 for the binary |
-| [VEX-Gamma601-Audit4.bundle](VEX-Gamma601-Audit4.bundle) | Complete Git history, exact source, and test evidence |
-| [Stratum V1/V2 audit](AUDIT-STRATUM-V1-V2-2026-11-21.md) | Findings on share replies, fresh work, and reconnects |
+[Changes and bench checklist](audit5/AUDIT.md) · [reviewable patch series](audit5/patches) · [source commit](audit5/source.lock) · [build and emulator runs](https://github.com/itsvex123/Axe-OS-Firmware-update/actions/workflows/gamma-audit5.yml).
 
-Firmware source: `fd26427173401e9d0e84b2a02738e98616dd215a`. The archive contains the previously tested image, with 97 passing QEMU tests and both host sanitizer configurations passing.
+The build publishes the new app OTA as `esp-miner.bin` alongside `ESP-MINER-SHA256.txt`, full browsable source under `firmware/`, and evidence under `audit5/verification/` after its software gates pass. Use AxeOS's **firmware** upload; this is not a USB factory image. In the source-only checkpoint, there is deliberately no root binary. Use the previous release until the new image has been published.
 
-To restore the source, download the Git bundle and run:
+Restore this revision independently from the two bundles:
 
 ```sh
-git clone --branch main VEX-Gamma601-Audit4.bundle vex-gamma601
+git clone --no-checkout VEX-Gamma601-Audit4.bundle src
+git -C src fetch ../audit5/source.bundle refs/heads/vex/dual-audit5
+git -C src checkout --detach FETCH_HEAD
+test "$(git -C src rev-parse HEAD)" = "$(cat audit5/source.lock)"
 ```
-
-Based on [bitaxeorg/ESP-Miner](https://github.com/bitaxeorg/ESP-Miner). See [LICENSE](LICENSE).

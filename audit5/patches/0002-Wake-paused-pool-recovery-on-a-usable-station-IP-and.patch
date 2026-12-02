@@ -1,0 +1,168 @@
+From 897362deea5369f2d843f764d41f459c0c8c4877 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 2 Dec 2026 15:35:00 -0700
+Subject: [PATCH 2/7] Wake paused pool recovery on a usable station IP and
+ honor the first retry deadline
+
+---
+ main/tasks/protocol_coordinator.c | 89 ++++++++++++++++++++-----------
+ 1 file changed, 58 insertions(+), 31 deletions(-)
+
+diff --git a/main/tasks/protocol_coordinator.c b/main/tasks/protocol_coordinator.c
+index 6f57747..643b170 100644
+--- a/main/tasks/protocol_coordinator.c
++++ b/main/tasks/protocol_coordinator.c
+@@ -1,5 +1,7 @@
+ #include "esp_log.h"
+ #include "esp_timer.h"
++#include "esp_event.h"
++#include "esp_netif.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/queue.h"
+ #include "freertos/task.h"
+@@ -35,6 +37,7 @@ typedef enum {
+     COORD_EVENT_PROTOCOL_SUCCESS,
+     COORD_EVENT_V1_TASK_EXITED,
+     COORD_EVENT_V2_TASK_EXITED,
++    COORD_EVENT_IP_READY,
+ } coordinator_event_t;
+ 
+ #define HEARTBEAT_INTERVAL_MS 60000
+@@ -49,6 +52,23 @@ static coordinator_state_t s_state = COORD_STATE_IDLE;
+ static QueueHandle_t s_event_queue = NULL;
+ static _Atomic uint32_t s_v1_should_shutdown;
+ static _Atomic uint32_t s_v2_should_shutdown;
++// Only a paused coordinator needs this edge; bursts of IP events cannot fill
++// the queue ahead of protocol lifecycle events.
++static _Atomic bool s_recovery_armed;
++
++static void on_station_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
++{
++    (void)arg; (void)base;
++    if (!atomic_load(&s_recovery_armed)) return;
++    if (id == IP_EVENT_GOT_IP6) {
++        const ip_event_got_ip6_t *ip = data;
++        if (!ip || ip->esp_netif != esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") ||
++            esp_netif_ip6_get_addr_type(&ip->ip6_info.ip) == ESP_IP6_ADDR_IS_LINK_LOCAL) return;
++    } else if (id != IP_EVENT_STA_GOT_IP) return;
++    if (!atomic_exchange(&s_recovery_armed, false)) return;
++    coordinator_event_t event = COORD_EVENT_IP_READY;
++    if (xQueueSend(s_event_queue, &event, 0) != pdTRUE) atomic_store(&s_recovery_armed, true);
++}
+ 
+ // Protocol tracking
+ static stratum_protocol_t s_primary_protocol;
+@@ -71,6 +91,9 @@ void protocol_coordinator_init(GlobalState *gs)
+ {
+     s_global_state = gs;
+     s_event_queue = xQueueCreate(8, sizeof(coordinator_event_t));
++    if (s_event_queue &&
++        esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, on_station_ip, NULL) != ESP_OK)
++        ESP_LOGW(TAG, "IP recovery notification unavailable; retaining timed pool recovery");
+     s_v1_should_shutdown = false;
+     s_v2_should_shutdown = false;
+     s_heartbeat_enabled = false;
+@@ -343,6 +366,7 @@ static int pool_failure_threshold(GlobalState *gs)
+ static void enter_paused_state(GlobalState *gs)
+ {
+     s_state = COORD_STATE_PAUSED;
++    atomic_store(&s_recovery_armed, true);
+     gs->SYSTEM_MODULE.pools_unavailable = true;
+     s_heartbeat_enabled = false;
+     ESP_LOGW(TAG, "All configured pools unreachable, pausing mining to conserve power.");
+@@ -353,6 +377,7 @@ static void enter_paused_state(GlobalState *gs)
+ // pool is reachable.
+ static void resume_on_pool(GlobalState *gs, bool use_fallback, TaskHandle_t standby)
+ {
++    atomic_store(&s_recovery_armed, false);
+     s_consecutive_pool_failures = 0;
+     gs->SYSTEM_MODULE.pools_unavailable = false;
+     gs->SYSTEM_MODULE.is_using_fallback = use_fallback;
+@@ -402,6 +427,12 @@ static void try_resume_from_paused(GlobalState *gs)
+ static void handle_event(GlobalState *gs, coordinator_event_t evt)
+ {
+     switch (evt) {
++        case COORD_EVENT_IP_READY:
++            if (s_state == COORD_STATE_PAUSED) {
++                try_resume_from_paused(gs);
++                if (s_state == COORD_STATE_PAUSED) atomic_store(&s_recovery_armed, true);
++            }
++            break;
+         case COORD_EVENT_PROTOCOL_FAILED: {
+             if (s_state == COORD_STATE_PAUSED) {
+                 // Stray failure from a task that exited after we already paused — ignore.
+@@ -493,44 +524,40 @@ void protocol_coordinator_task(void *pvParameters)
+     // Heartbeat initial delay state — give fallback connection time to establish
+     // before probing primary pool
+     bool heartbeat_initial_delay = false;
+-    int64_t heartbeat_delay_start = 0;
++    int64_t next_probe_us = 0;
+ 
+     // Main non-blocking event loop
+     while (1) {
+         coordinator_event_t evt;
+-        TickType_t wait;
+-        if (s_state == COORD_STATE_PAUSED) {
+-            wait = pdMS_TO_TICKS(RECOVERY_PROBE_INTERVAL_MS);
+-        } else if (s_heartbeat_enabled) {
+-            wait = pdMS_TO_TICKS(HEARTBEAT_INTERVAL_MS);
+-        } else {
+-            wait = portMAX_DELAY;
++        bool paused = s_state == COORD_STATE_PAUSED;
++        bool timed = paused || s_heartbeat_enabled;
++        int64_t now = esp_timer_get_time();
++        if (timed && !next_probe_us) {
++            unsigned ms = paused ? RECOVERY_PROBE_INTERVAL_MS :
++                (heartbeat_initial_delay ? INITIAL_HEARTBEAT_DELAY_MS : HEARTBEAT_INTERVAL_MS);
++            next_probe_us = now + (int64_t)ms * 1000;
++        }
++        if (timed && now >= next_probe_us) {
++            next_probe_us = 0;
++            heartbeat_initial_delay = false;
++            if (paused) try_resume_from_paused(gs);
++            else do_heartbeat_probe(gs);
++            continue;
++        }
++        TickType_t wait = portMAX_DELAY;
++        if (timed) {
++            wait = pdMS_TO_TICKS((next_probe_us - now + 999) / 1000);
++            if (!wait) wait = 1;
+         }
+-
+         bool was_heartbeat_enabled = s_heartbeat_enabled;
+-
+-        if (xQueueReceive(s_event_queue, &evt, wait) == pdTRUE) {
+-            handle_event(gs, evt);
+-
+-            // Detect heartbeat disabled→enabled transition, reset initial delay
+-            if (s_heartbeat_enabled && !was_heartbeat_enabled) {
+-                heartbeat_initial_delay = true;
+-                heartbeat_delay_start = esp_timer_get_time();
+-            }
+-        } else if (s_state == COORD_STATE_PAUSED) {
+-            // Recovery probe — try to bring a pool back online.
+-            try_resume_from_paused(gs);
+-        } else if (s_heartbeat_enabled) {
+-            // Timeout expired — time for a heartbeat probe
+-            if (heartbeat_initial_delay) {
+-                int64_t elapsed_ms = (esp_timer_get_time() - heartbeat_delay_start) / 1000;
+-                if (elapsed_ms < INITIAL_HEARTBEAT_DELAY_MS) {
+-                    continue;
+-                }
+-                heartbeat_initial_delay = false;
+-            }
+-            do_heartbeat_probe(gs);
++        if (xQueueReceive(s_event_queue, &evt, wait) != pdTRUE) continue;
++        handle_event(gs, evt);
++        if (paused != (s_state == COORD_STATE_PAUSED) || was_heartbeat_enabled != s_heartbeat_enabled ||
++            (paused && evt == COORD_EVENT_IP_READY)) {
++            next_probe_us = 0;
++            heartbeat_initial_delay = s_heartbeat_enabled && !was_heartbeat_enabled;
+         }
++
+     }
+ 
+     vTaskDelete(NULL);
+-- 
+2.56.1
+

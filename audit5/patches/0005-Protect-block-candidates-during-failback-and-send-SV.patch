@@ -1,0 +1,602 @@
+From 704e2e560848310a8abf6bc6171ec2233df63d27 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 2 Dec 2026 16:18:43 -0700
+Subject: [PATCH 5/7] Protect block candidates during failback and send SV1
+ controls off the receiver
+
+---
+ components/stratum/include/stratum_api.h      |  1 +
+ .../stratum/include/stratum_v1_transport.h    |  3 +
+ components/stratum/stratum_api.c              | 51 +++++++++-----
+ components/stratum/stratum_v1_transport.c     | 25 +++++++
+ main/tasks/asic_result_task.c                 |  6 +-
+ main/tasks/share_sender.c                     | 68 ++++++++++++++++++-
+ main/tasks/share_sender.h                     |  3 +
+ main/tasks/stratum_v1_task.c                  | 40 ++++++-----
+ tools/host-tests/share-stubs/global_state.h   |  5 ++
+ tools/host-tests/test_coordinator.py          |  2 +-
+ tools/host-tests/test_share_sender.c          | 25 ++++++-
+ tools/host-tests/test_stratum_v1_transport.c  |  1 +
+ tools/host-tests/test_v1_handoff.py           | 10 +--
+ 13 files changed, 194 insertions(+), 46 deletions(-)
+
+diff --git a/components/stratum/include/stratum_api.h b/components/stratum/include/stratum_api.h
+index 7f319c8..a402840 100644
+--- a/components/stratum/include/stratum_api.h
++++ b/components/stratum/include/stratum_api.h
+@@ -106,6 +106,7 @@ int STRATUM_V1_authorize(esp_transport_handle_t transport, int send_uid, const c
+ 
+ int STRATUM_V1_configure_version_rolling(esp_transport_handle_t transport, int send_uid);
+ 
++int STRATUM_V1_control_reply(esp_transport_handle_t transport, int id, bool version, bool (*yield_to_candidate)(void));
+ int STRATUM_V1_pong(esp_transport_handle_t transport, int message_id);
+ 
+ int STRATUM_V1_send_version(esp_transport_handle_t transport, int message_id);
+diff --git a/components/stratum/include/stratum_v1_transport.h b/components/stratum/include/stratum_v1_transport.h
+index 2663fa6..fd1528f 100644
+--- a/components/stratum/include/stratum_v1_transport.h
++++ b/components/stratum/include/stratum_v1_transport.h
+@@ -15,6 +15,7 @@ typedef struct {
+     esp_transport_handle_t transport;
+     esp_transport_handle_t *published_transport;
+     uint32_t generation;
++    uint32_t session_generation; // stable across clean jobs
+     bool interrupted;
+     // V1 wire state belongs to the published socket; the user string is
+     // borrowed from the immutable boot pool configuration.
+@@ -34,6 +35,8 @@ void stratum_v1_transport_guard_unlock(stratum_v1_transport_guard_t *guard);
+ // Returns NULL if the work epoch has already been invalidated.
+ esp_transport_handle_t stratum_v1_transport_guard_acquire(stratum_v1_transport_guard_t *guard,
+                                                            uint32_t generation);
++esp_transport_handle_t stratum_v1_transport_guard_acquire_session(stratum_v1_transport_guard_t *guard, uint32_t session);
++bool stratum_v1_transport_guard_seal_idle(stratum_v1_transport_guard_t *guard);
+ void stratum_v1_transport_guard_release(stratum_v1_transport_guard_t *guard);
+ // Requires the guard lock. The pool must have completed TCP/TLS connection.
+ void stratum_v1_transport_guard_publish_locked(stratum_v1_transport_guard_t *guard,
+diff --git a/components/stratum/stratum_api.c b/components/stratum/stratum_api.c
+index 5aad794..d830206 100644
+--- a/components/stratum/stratum_api.c
++++ b/components/stratum/stratum_api.c
+@@ -591,28 +591,43 @@ int STRATUM_V1_authorize(esp_transport_handle_t transport, int send_uid, const c
+     return stratum_write_line(transport, authorize_msg, TRANSPORT_TIMEOUT_MS);
+ }
+ 
+-int STRATUM_V1_pong(esp_transport_handle_t transport, int message_id)
++typedef struct {
++    esp_transport_handle_t t;
++    int id;
++    bool version;
++    bool (*yield)(void);
++    char line[128];
++} v1_control_msg;
++
++static int prepare_control(void *arg, const char **line)
+ {
+-    char pong_msg[BUFFER_SIZE];
+-    snprintf(pong_msg, sizeof(pong_msg),
+-        "{\"id\":%d,\"method\":\"pong\",\"params\":[]}\n",
+-        message_id);
+-    debug_stratum_tx(pong_msg);
+-    
+-    return stratum_write_line(transport, pong_msg, TRANSPORT_TIMEOUT_MS);
++    v1_control_msg *c = arg;
++    if (c->yield) {
++        if (c->yield()) return STRATUM_WRITE_DEFERRED;
++        int ready = esp_transport_poll_write(c->t, 0);
++        if (ready < 0) return -1;
++        if (!ready || c->yield()) return STRATUM_WRITE_DEFERRED;
++    }
++    int n = c->version ? snprintf(c->line, sizeof(c->line), "{\"id\":%d,\"result\":\"%s\",\"error\":null}\n",
++                                  c->id, esp_app_get_description()->version)
++                       : snprintf(c->line, sizeof(c->line), "{\"id\":%d,\"method\":\"pong\",\"params\":[]}\n", c->id);
++    if (n < 0 || n >= (int)sizeof(c->line)) return -1;
++    *line = c->line;
++    return 0;
+ }
+ 
+-int STRATUM_V1_send_version(esp_transport_handle_t transport, int message_id)
++int STRATUM_V1_control_reply(esp_transport_handle_t t, int id, bool version, bool (*yield_to_candidate)(void))
+ {
+-    char version_msg[BUFFER_SIZE];
+-    const esp_app_desc_t *app_desc = esp_app_get_description();
+-    const char *version = app_desc->version;
+-    snprintf(version_msg, sizeof(version_msg),
+-        "{\"id\":%d,\"result\":\"%s\",\"error\":null}\n",
+-        message_id, version);
+-    debug_stratum_tx(version_msg);
+-    
+-    return stratum_write_line(transport, version_msg, TRANSPORT_TIMEOUT_MS);
++    v1_control_msg c = {.t = t, .id = id, .version = version, .yield = yield_to_candidate};
++    return stratum_write_line_prepared(t, TRANSPORT_TIMEOUT_MS, yield_to_candidate != NULL, prepare_control, &c);
++}
++int STRATUM_V1_pong(esp_transport_handle_t t, int id)
++{
++    return STRATUM_V1_control_reply(t, id, false, NULL);
++}
++int STRATUM_V1_send_version(esp_transport_handle_t t, int id)
++{
++    return STRATUM_V1_control_reply(t, id, true, NULL);
+ }
+ 
+ /// @param transport Transport to write to
+diff --git a/components/stratum/stratum_v1_transport.c b/components/stratum/stratum_v1_transport.c
+index 6681820..b45a208 100644
+--- a/components/stratum/stratum_v1_transport.c
++++ b/components/stratum/stratum_v1_transport.c
+@@ -19,6 +19,7 @@ void stratum_v1_transport_guard_init(stratum_v1_transport_guard_t *guard,
+     guard->transport = NULL;
+     guard->published_transport = published_transport;
+     guard->generation = 0;
++    guard->session_generation = 0;
+     guard->interrupted = false;
+     atomic_init(&guard->active_generation, 0);
+     atomic_init(&guard->v1_version_mask, 0);
+@@ -51,6 +52,29 @@ esp_transport_handle_t stratum_v1_transport_guard_acquire(stratum_v1_transport_g
+     return transport;
+ }
+ 
++esp_transport_handle_t stratum_v1_transport_guard_acquire_session(stratum_v1_transport_guard_t *guard, uint32_t session)
++{
++    pthread_mutex_lock(&guard->lock);
++    esp_transport_handle_t t = session && guard->session_generation == session && !guard->interrupted ? guard->transport : NULL;
++    if (t) ++guard->senders;
++    pthread_mutex_unlock(&guard->lock);
++    return t;
++}
++
++// Commit voluntary retirement without interrupting an already-started frame.
++// The coordinator owns the subsequent physical shutdown; no socket I/O here.
++bool stratum_v1_transport_guard_seal_idle(stratum_v1_transport_guard_t *guard)
++{
++    pthread_mutex_lock(&guard->lock);
++    bool idle = !guard->senders && !guard->interrupted && guard->transport;
++    if (idle) {
++        guard->interrupted = true;
++        atomic_store_explicit(&guard->active_generation, 0, memory_order_release);
++    }
++    pthread_mutex_unlock(&guard->lock);
++    return idle;
++}
++
+ void stratum_v1_transport_guard_release(stratum_v1_transport_guard_t *guard)
+ {
+     pthread_mutex_lock(&guard->lock);
+@@ -67,6 +91,7 @@ void stratum_v1_transport_guard_publish_locked(stratum_v1_transport_guard_t *gua
+         ++guard->generation; // Reserve zero for an inactive session.
+     }
+     guard->interrupted = false;
++    guard->session_generation = guard->generation;
+     guard->transport = transport;
+     *guard->published_transport = transport;
+     atomic_store_explicit(&guard->active_generation, guard->generation, memory_order_release);
+diff --git a/main/tasks/asic_result_task.c b/main/tasks/asic_result_task.c
+index a15e7a2..6e31075 100644
+--- a/main/tasks/asic_result_task.c
++++ b/main/tasks/asic_result_task.c
+@@ -71,6 +71,7 @@ void ASIC_result_task(void *pvParameters)
+         size_t en2_len = active_job_snapshot.extranonce2 ? strnlen(active_job_snapshot.extranonce2, sizeof extranonce2_copy) : sizeof extranonce2_copy;
+         bool metadata_valid = id_len < sizeof jobid_copy && en2_len < sizeof extranonce2_copy;
+         if (metadata_valid) {
++            share_sender_classifying(true);
+             memcpy(jobid_copy, active_job_snapshot.jobid, id_len + 1);
+             memcpy(extranonce2_copy, active_job_snapshot.extranonce2, en2_len + 1);
+             active_job_snapshot.jobid = jobid_copy;
+@@ -86,13 +87,15 @@ void ASIC_result_task(void *pvParameters)
+             bool current = active_job->work_kind == WORK_V1
+                 ? stratum_v1_transport_guard_job_matches(&GLOBAL_STATE->v1_transport_guard, active_job->v1_connection_generation)
+                 : stratum_v1_transport_guard_job_matches(&GLOBAL_STATE->v2_transport_guard, active_job->v2_connection_generation);
+-            if (!current) continue;
++            if (!current) { share_sender_classifying(false); continue; }
+         }
+         uint8_t hash[32];
+         if (!test_nonce_hash(active_job, asic_result->nonce, asic_result->rolled_version, hash)) {
++            share_sender_classifying(false);
+             continue;
+         }
+         if (GLOBAL_STATE->SELF_TEST_MODULE.is_active) {
++            share_sender_classifying(false);
+             self_test_record_nonce(GLOBAL_STATE, hash_to_pdiff(hash));
+             continue;
+         }
+@@ -105,6 +108,7 @@ void ASIC_result_task(void *pvParameters)
+             if (!share_sender_enqueue(active_job, asic_result, block_candidate))
+                 ESP_LOGE(TAG, "Share queue full or serialization failed; share not submitted");
+         }
++        share_sender_classifying(false);
+         double nonce_diff = hash_to_pdiff(hash);
+         uint32_t version_bits = asic_result->rolled_version & active_job->version_mask;
+         //log the ASIC response
+diff --git a/main/tasks/share_sender.c b/main/tasks/share_sender.c
+index a4ae279..ec535a6 100644
+--- a/main/tasks/share_sender.c
++++ b/main/tasks/share_sender.c
+@@ -35,6 +35,11 @@ static QueueHandle_t queue;
+ static StaticQueue_t queue_control;
+ static QueueHandle_t candidate_queue;
+ static StaticQueue_t candidate_queue_control;
++typedef struct { uint32_t session; int id; bool version; } v1_control;
++static StaticQueue_t control_meta;
++static uint8_t control_storage[4 * sizeof(v1_control)];
++static QueueHandle_t control_queue;
++static _Atomic uint32_t classifying;
+ static TaskHandle_t sender_handle;
+ static pending_share *held_ordinary; // one extra PSRAM slot, owned only by sender
+ static _Atomic uint32_t candidate_in_flight;
+@@ -47,6 +52,37 @@ bool share_sender_candidate_busy(void)
+             atomic_load_explicit(&candidate_in_flight, memory_order_acquire) != 0);
+ }
+ 
++// One result collector. It announces classification under the existing slot
++// mutex and clears it after admission, before logging/scoreboard work.
++void share_sender_classifying(bool active)
++{
++    atomic_store_explicit(&classifying, active, memory_order_release);
++}
++bool share_sender_try_handoff(GlobalState *state, bool current_is_v2)
++{
++    pthread_mutex_lock(&state->valid_jobs_lock);
++    bool ok = !atomic_load_explicit(&classifying, memory_order_acquire) && !share_sender_candidate_busy() &&
++        stratum_v1_transport_guard_seal_idle(current_is_v2 ? &state->v2_transport_guard : &state->v1_transport_guard);
++    pthread_mutex_unlock(&state->valid_jobs_lock);
++    return ok;
++}
++bool share_sender_enqueue_control(uint32_t session, int id, bool version)
++{
++    v1_control c = {.session = session, .id = id, .version = version};
++    if (!control_queue || !sender_handle || !session || xQueueSend(control_queue, &c, 0) != pdTRUE) return false;
++    xTaskNotifyGive(sender_handle);
++    return true;
++}
++static int send_control(GlobalState *state, const v1_control *c)
++{
++    esp_transport_handle_t t = stratum_v1_transport_guard_acquire_session(&state->v1_transport_guard, c->session);
++    if (!t) return STRATUM_WRITE_DISCARDED;
++    int ret = STRATUM_V1_control_reply(t, c->id, c->version, share_sender_candidate_busy);
++    if (ret == -1) stratum_v1_transport_guard_interrupt(&state->v1_transport_guard);
++    stratum_v1_transport_guard_release(&state->v1_transport_guard);
++    return ret;
++}
++
+ typedef struct {
+     stratum_v1_transport_guard_t *guard;
+     const pending_share *share;
+@@ -156,7 +192,9 @@ static void sender_task(void *arg)
+ {
+     GlobalState *state = arg;
+     pending_share candidate;
+-    bool holding = false;
++    bool holding = false, holding_control = false;
++    v1_control control;
++    int64_t control_since = 0;
+     int64_t held_since = 0;
+     while (1) {
+         // Set the flag before the dequeue so the coordinator cannot miss a
+@@ -173,6 +211,24 @@ static void sender_task(void *arg)
+         }
+         atomic_store_explicit(&candidate_in_flight, 0, memory_order_release);
+ 
++        if (!holding_control && xQueueReceive(control_queue, &control, 0) == pdTRUE) {
++            holding_control = true;
++            control_since = esp_timer_get_time();
++        }
++        if (holding_control) {
++            int ret = send_control(state, &control);
++            if (ret != STRATUM_WRITE_DEFERRED) holding_control = false;
++            else if (esp_timer_get_time() - control_since >= INT64_C(5000000)) {
++                // Reconnect only this original session; never close its successor.
++                esp_transport_handle_t t = stratum_v1_transport_guard_acquire_session(&state->v1_transport_guard, control.session);
++                if (t) {
++                    stratum_v1_transport_guard_interrupt(&state->v1_transport_guard);
++                    stratum_v1_transport_guard_release(&state->v1_transport_guard);
++                }
++                holding_control = false;
++            }
++            if (share_sender_candidate_busy()) continue;
++        }
+         if (!holding && xQueueReceive(queue, held_ordinary, 0) == pdTRUE) {
+             holding = true;
+             held_since = esp_timer_get_time();
+@@ -190,7 +246,9 @@ static void sender_task(void *arg)
+                 continue;
+             }
+             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20) ? pdMS_TO_TICKS(20) : 1);
+-        } else {
++        } else if (holding_control) {
++            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20) ? pdMS_TO_TICKS(20) : 1);
++        } else if (!uxQueueMessagesWaiting(control_queue)) {
+             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+         }
+     }
+@@ -208,7 +266,13 @@ bool share_sender_start(GlobalState *state)
+     if (!candidate_storage) { vQueueDelete(queue); queue = NULL; free(storage); return false; }
+     candidate_queue = xQueueCreateStatic(CANDIDATE_QUEUE_LENGTH, sizeof(pending_share), candidate_storage, &candidate_queue_control);
+     if (!candidate_queue) { free(candidate_storage); vQueueDelete(queue); queue = NULL; free(storage); return false; }
++    control_queue = xQueueCreateStatic(4, sizeof(v1_control), control_storage, &control_meta);
++    if (!control_queue) {
++        vQueueDelete(candidate_queue); candidate_queue = NULL; free(candidate_storage);
++        vQueueDelete(queue); queue = NULL; free(storage); return false;
++    }
+     if (xTaskCreate(sender_task, "share sender", 6144, state, 16, &sender_handle) != pdPASS) {
++        vQueueDelete(control_queue); control_queue = NULL;
+         vQueueDelete(candidate_queue); candidate_queue = NULL; free(candidate_storage);
+         vQueueDelete(queue); queue = NULL; free(storage); return false;
+     }
+diff --git a/main/tasks/share_sender.h b/main/tasks/share_sender.h
+index e39c17c..af75e32 100644
+--- a/main/tasks/share_sender.h
++++ b/main/tasks/share_sender.h
+@@ -4,5 +4,8 @@
+ #include "asic_common.h"
+ typedef struct GlobalState GlobalState;
+ bool share_sender_candidate_busy(void);
++void share_sender_classifying(bool active);
++bool share_sender_try_handoff(GlobalState *state, bool current_is_v2);
++bool share_sender_enqueue_control(uint32_t session, int id, bool version);
+ bool share_sender_start(GlobalState *state);
+ bool share_sender_enqueue(const bm_job *job, const task_result *result, bool block_candidate);
+diff --git a/main/tasks/stratum_v1_task.c b/main/tasks/stratum_v1_task.c
+index 68259d3..7b02d94 100644
+--- a/main/tasks/stratum_v1_task.c
++++ b/main/tasks/stratum_v1_task.c
+@@ -3,6 +3,7 @@
+ #include "global_state.h"
+ #include <lwip/tcpip.h>
+ #include "stratum_v1_task.h"
++#include "share_sender.h"
+ #include "stratum_api.h"
+ #include "stratum_reader.h"
+ #include "stratum_probe.h"
+@@ -135,13 +136,14 @@ typedef struct {
+     char *extranonce;
+     double difficulty;
+     uint32_t mask;
+-    uint32_t generation;
++    uint32_t generation, session_id;
+     int addr_family;
+     int width;
+     bool rolling;
+     bool subscribed;
+     bool authorized;
+     bool live;
++    bool work_usable;
+ } stratum_v1_session_t;
+ 
+ static const PoolConfig *v1_pool(GlobalState *state, bool use_fallback)
+@@ -150,23 +152,21 @@ static const PoolConfig *v1_pool(GlobalState *state, bool use_fallback)
+     return &state->SYSTEM_MODULE.pools[idx];
+ }
+ 
++static esp_transport_handle_t v1_new_transport(void *ctx)
++{
++    const PoolConfig *pool = ctx;
++    esp_transport_handle_t t = STRATUM_V1_transport_init(pool->tls, pool->cert);
++    if (t && pool->tls != DISABLED) esp_transport_ssl_set_common_name(t, pool->url);
++    return t;
++}
++
+ static bool v1_open(const PoolConfig *pool, stratum_v1_session_t *session)
+ {
+-    stratum_connection_info_t addr;
+-    if (!pool->url || !pool->url[0] || !pool->port ||
+-        stratum_socket_resolve(pool->url, pool->port, &addr) != ESP_OK) return false;
+-    session->transport = STRATUM_V1_transport_init(pool->tls, pool->cert);
+-    if (!session->transport) return false;
+     session->pool = pool;
+-    session->addr_family = addr.addr_family;
+     session->difficulty = 1.0;
+-    if (pool->tls != DISABLED) esp_transport_ssl_set_common_name(session->transport, pool->url);
+-    if (esp_transport_connect(session->transport, addr.host_ip, pool->port, TRANSPORT_TIMEOUT_MS) != ESP_OK) {
+-        ESP_LOGW(TAG, "Could not open SV1 pool connection to %s:%u", pool->url, pool->port);
+-        return false;
+-    }
+-    stratum_socket_set_options(session->transport);
+-    return true;
++    session->transport = stratum_socket_connect_pool(pool->url, pool->port, TRANSPORT_TIMEOUT_MS,
++        v1_new_transport, (void *)pool, &session->addr_family);
++    return session->transport != NULL;
+ }
+ 
+ static bool v1_login(GlobalState *state, const stratum_v1_session_t *session)
+@@ -208,6 +208,7 @@ static bool v1_attach(GlobalState *state, stratum_v1_session_t *session)
+     atomic_store_explicit(&guard->v1_version_mask, session->mask, memory_order_release);
+     stratum_v1_transport_guard_publish_locked(guard, session->transport);
+     session->generation = stratum_v1_transport_guard_generation_locked(guard);
++    session->session_id = session->generation;
+     session->live = true;
+     stratum_v1_transport_guard_unlock(guard);
+     state->version_mask = session->mask;
+@@ -244,7 +245,7 @@ static void v1_accept_notify(GlobalState *state, stratum_v1_session_t *session,
+     if (notify->clean_jobs) {
+         work_item_free(session->pending);
+         session->pending = NULL;
+-        if (session->live) session->generation = invalidate_v1_work(state);
++        if (session->live) { session->work_usable = false; session->generation = invalidate_v1_work(state); }
+     }
+     work_item *item = work_item_create(WORK_V1, notify, (void (*)(void *))STRATUM_V1_free_mining_notify);
+     if (!item) return;
+@@ -279,6 +280,7 @@ static bool v1_publish_pending(GlobalState *state, stratum_v1_session_t *session
+     queue_enqueue_latest(&state->stratum_queue, item);
+     SYSTEM_notify_new_ntime(state, ntime);
+     state->SYSTEM_MODULE.work_received++;
++    session->work_usable = true;
+     return true;
+ }
+ 
+@@ -318,7 +320,7 @@ static bool v1_process_message(GlobalState *state, stratum_v1_session_t *session
+                 strcmp(session->extranonce, msg->extranonce_str) == 0) break;
+             work_item_free(session->pending);
+             session->pending = NULL;
+-            if (session->live) session->generation = invalidate_v1_work(state);
++            if (session->live) { session->work_usable = false; session->generation = invalidate_v1_work(state); }
+         }
+         free(session->extranonce);
+         session->extranonce = msg->extranonce_str;
+@@ -327,8 +329,10 @@ static bool v1_process_message(GlobalState *state, stratum_v1_session_t *session
+         session->subscribed = true;
+         break;
+     case MINING_PING:
++        if (session->live) return share_sender_enqueue_control(session->session_id, msg->message_id, false);
+         return STRATUM_V1_pong(session->transport, msg->message_id) >= 0;
+     case CLIENT_GET_VERSION:
++        if (session->live) return share_sender_enqueue_control(session->session_id, msg->message_id, true);
+         return STRATUM_V1_send_version(session->transport, msg->message_id) >= 0;
+     case CLIENT_RECONNECT:
+         return false;
+@@ -402,8 +406,10 @@ static void v1_run(GlobalState *state, const PoolConfig *pool, stratum_v1_sessio
+                     retries = 0;
+                     protocol_coordinator_notify_success();
+                 }
++                if (session->work_usable) deadline = 0;
++                else if (!deadline) deadline = esp_timer_get_time() + STRATUM_FIRST_WORK_TIMEOUT_US;
+                 if (protocol_coordinator_v1_should_shutdown()) break;
+-            } while (v1_read_message(state, session, qualified ? 0 : deadline));
++            } while (v1_read_message(state, session, deadline));
+         }
+         v1_session_close(state, session);
+         prepared = NULL;
+diff --git a/tools/host-tests/share-stubs/global_state.h b/tools/host-tests/share-stubs/global_state.h
+index 08586c7..c7c6a80 100644
+--- a/tools/host-tests/share-stubs/global_state.h
++++ b/tools/host-tests/share-stubs/global_state.h
+@@ -3,6 +3,7 @@
+ #include <stdint.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
++#include <pthread.h>
+ #include "freertos/queue.h"
+ typedef struct {const char *v1_submit_user; bool v1_version_rolling; _Atomic uint32_t v1_version_mask;} stratum_v1_transport_guard_t;
+ typedef void *esp_transport_handle_t;
+@@ -10,6 +11,7 @@ typedef struct {char *user;} PoolConfig;
+ typedef struct GlobalState {
+  struct {bool is_using_fallback;uint16_t secondary_pool_index,primary_pool_index;PoolConfig pools[2];float process_time;} SYSTEM_MODULE;
+  stratum_v1_transport_guard_t v1_transport_guard,v2_transport_guard;
++ pthread_mutex_t valid_jobs_lock;
+  int send_uid,stratum_mux;
+ } GlobalState;
+ #define taskENTER_CRITICAL(p) ((void)(p))
+@@ -21,5 +23,8 @@ void *stratum_v1_transport_guard_get_locked(stratum_v1_transport_guard_t*);
+ esp_transport_handle_t stratum_v1_transport_guard_acquire(stratum_v1_transport_guard_t*,uint32_t);
+ void stratum_v1_transport_guard_release(stratum_v1_transport_guard_t*);
+ 
++bool stratum_v1_transport_guard_seal_idle(stratum_v1_transport_guard_t*);
++void *stratum_v1_transport_guard_acquire_session(stratum_v1_transport_guard_t*,uint32_t);
++void stratum_v1_transport_guard_interrupt(stratum_v1_transport_guard_t*);
+ int esp_transport_poll_write(esp_transport_handle_t,int);
+ void stratum_v1_transport_guard_interrupt_work(stratum_v1_transport_guard_t*,uint32_t);
+diff --git a/tools/host-tests/test_coordinator.py b/tools/host-tests/test_coordinator.py
+index db53fed..2ea7815 100644
+--- a/tools/host-tests/test_coordinator.py
++++ b/tools/host-tests/test_coordinator.py
+@@ -43,7 +43,7 @@ static unsigned starts,stop_calls,resets,clears,adopts,cancels,tries;
+ static GlobalState *state;
+ static void stratum_v2_probe_task(void *p) {(void)p;assert(0);}
+ static void stratum_v1_probe_task(void *p) {(void)p;assert(0);}
+-static bool share_sender_candidate_busy(void) {return candidate;}
++static bool share_sender_try_handoff(GlobalState*g,bool v2) {assert(g==state&&v2==(s_running_protocol==STRATUM_PROTOCOL_V2));return !candidate;}
+ static int xTaskCreateWithCaps(void (*fn)(void *),const char *name,int stack,void *p,int prio,TaskHandle_t *out,int caps)
+ {
+     stratum_v2_probe_args_t *args=p;
+diff --git a/tools/host-tests/test_share_sender.c b/tools/host-tests/test_share_sender.c
+index a3f61cb..9dad100 100644
+--- a/tools/host-tests/test_share_sender.c
++++ b/tools/host-tests/test_share_sender.c
+@@ -4,6 +4,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include "share_sender.h"
++#include "mining_target.h"
+ #include "global_state.h"
+ #include "work_queue.h"
+ #include "stratum_format.h"
+@@ -15,11 +16,16 @@ typedef struct mock_queue {unsigned cap,size,head,count;uint8_t *storage;} mock_
+ static void (*run_sender)(void*);
+ static void *sender_arg;
+ static jmp_buf done;
+-static int sends, notified, order[40], bits[40], counts[40], relaxed, check_rollback;
++static int sends, notified, order[64], bits[64], counts[64], relaxed, check_rollback;
+ static GlobalState state;
+ static bm_job job;
+ static task_result result;
+ static uint32_t active_generation=12;
++static unsigned controls;
++bool stratum_v1_transport_guard_seal_idle(stratum_v1_transport_guard_t*g){assert(g==&state.v1_transport_guard);return true;}
++void *stratum_v1_transport_guard_acquire_session(stratum_v1_transport_guard_t*g,uint32_t s){(void)g;return s==12?(void*)1:NULL;}
++void stratum_v1_transport_guard_interrupt(stratum_v1_transport_guard_t*g){(void)g;abort();}
++int STRATUM_V1_control_reply(void*t,int id,bool version,bool(*priority)(void)){assert(t&&id==77&&version&&!priority());controls++;return 1;}
+ QueueHandle_t xQueueCreateStatic(unsigned count,unsigned size,uint8_t *storage,StaticQueue_t *control) {
+  (void)control;mock_queue *q=calloc(1,sizeof *q);q->cap=count;q->size=size;q->storage=storage;return q;
+ }
+@@ -80,7 +86,7 @@ int STRATUM_V1_submit_prepared(void *transport,int uid,bool opportunistic,
+  const char head[]="\"params\":[\"worker\",\"job\",\"0000000000000000\",\"00000000\",\"";
+  const char *params=strstr(line,head);
+  unsigned nonce, version; int used=0;
+- assert(params&&sends<40);params+=strlen(head);
++ assert(params&&sends<64);params+=strlen(head);
+  assert(sscanf(params,"%8x%n",&nonce,&used)==1&&used==8&&params[8]=='"');
+  order[sends]=nonce;
+  counts[sends]=params[9]==','?6:5;
+@@ -145,6 +151,21 @@ int main(void) {
+  result.nonce=35;assert(share_sender_enqueue(&job,&result,false));check_rollback=1;
+  if(!setjmp(done))run_sender(sender_arg);
+  assert(sends==27&&order[25]==102&&order[26]==35);
++ assert(share_sender_enqueue_control(12,77,true));assert(share_sender_enqueue_control(18,78,true));
++ result.nonce=103;assert(share_sender_enqueue(&job,&result,true));
++ assert(!share_sender_try_handoff(&state,false));
++ if(!setjmp(done))run_sender(sender_arg);
++ assert(controls==1&&order[27]==103);
++ share_sender_classifying(true);assert(!share_sender_try_handoff(&state,false));share_sender_classifying(false);
++ assert(share_sender_try_handoff(&state,false));
++ // With all normal slots full, feed the actual regtest genesis digest through the production comparator and sender.
++ const uint8_t genesis[32]={0x6,0x22,0x6e,0x46,0x11,0x1a,0xb,0x59,0xca,0xaf,0x12,0x60,0x43,0xeb,0x5b,0xbf,0x28,0xc3,0x4f,0x3a,0x5e,0x33,0x2a,0x1f,0xc7,0xb2,0xb7,0x3c,0xf1,0x88,0x91,0xf};
++ uint8_t target[32];assert(mining_target_from_compact(0x207fffff,target));
++ for(int i=0;i<16;i++){result.nonce=200+i;assert(share_sender_enqueue(&job,&result,false));}
++ result.nonce=2;assert(share_sender_enqueue(&job,&result,mining_hash_meets_target(genesis,target)));
++ assert(!share_sender_try_handoff(&state,false));
++ if(!setjmp(done))run_sender(sender_arg);
++ assert(sends==45&&order[28]==2&&order[29]==200);
+  puts("PASS sender: priority under backpressure and before frame start, bounded queue, live BIP310 framing, no producer socket writes");
+  return 0;
+ }
+diff --git a/tools/host-tests/test_stratum_v1_transport.c b/tools/host-tests/test_stratum_v1_transport.c
+index beed27a..2e12347 100644
+--- a/tools/host-tests/test_stratum_v1_transport.c
++++ b/tools/host-tests/test_stratum_v1_transport.c
+@@ -61,6 +61,7 @@ int main(void) {
+     stratum_v1_transport_guard_publish_locked(&guard,(void *)42);
+     uint32_t second_generation = stratum_v1_transport_guard_generation_locked(&guard);
+     assert(second_generation != first_generation);
++    assert(!stratum_v1_transport_guard_acquire_session(&guard, first_generation));
+     assert(!stratum_v1_transport_guard_matches_locked(&guard,first_generation));
+     assert(stratum_v1_transport_guard_matches_locked(&guard,second_generation));
+     stratum_v1_transport_guard_unlock(&guard);
+diff --git a/tools/host-tests/test_v1_handoff.py b/tools/host-tests/test_v1_handoff.py
+index 19f7965..245e1cd 100644
+--- a/tools/host-tests/test_v1_handoff.py
++++ b/tools/host-tests/test_v1_handoff.py
+@@ -62,9 +62,8 @@ static const char *wire;
+ static unsigned reads,logins,closes,destroys,flushes,timings,opened;
+ static int64_t now=1000000;
+ static esp_transport_handle_t mock=(void *)22;
+-static int stratum_socket_resolve(const char*u,uint16_t p,stratum_connection_info_t*a)
+-{assert(u&&p);a->addr_family=AF_INET6;strcpy(a->host_ip,"::1");return ESP_OK;}
+-static void stratum_socket_set_options(esp_transport_handle_t t) {assert(t==mock);}
++
++static bool share_sender_enqueue_control(uint32_t session,int id,bool version){assert(session && id>=0);(void)version;return true;}
+ static bool wifi_is_connected(void) {return true;}
+ static bool protocol_coordinator_v1_should_shutdown(void) {return false;}
+ static void protocol_coordinator_notify_success(void) {abort();}
+@@ -79,8 +78,9 @@ static void SYSTEM_notify_accepted_share(GlobalState*g) {(void)g;abort();}
+ static void SYSTEM_notify_rejected_share(GlobalState*g,char*s) {(void)g;(void)s;abort();}
+ static void SYSTEM_notify_new_ntime(GlobalState*g,uint32_t nt) {(void)g;assert(nt);}
+ static void esp_transport_ssl_set_common_name(void *t,const char *name){assert(t&&name);}
+-static int esp_transport_connect(void*t,const char *addr,int p,int ms)
+-{assert(t==mock&&addr&&p&&ms==5000);opened++;return 0;}
++static esp_transport_handle_t stratum_socket_connect_pool(const char *url,uint16_t port,int ms,
++     esp_transport_handle_t(*create)(void*),void*ctx,int *family)
++{ assert(url&&port&&ms==5000); if(family)*family=AF_INET6; opened++;return create(ctx); }
+ int esp_transport_close(void*t){assert(t);closes++;return 0;}
+ int esp_transport_destroy(void*t){assert(t);destroys++;return 0;}
+ int esp_transport_get_socket(void*t){assert(t);return -1;}
+-- 
+2.56.1
+

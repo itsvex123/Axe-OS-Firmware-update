@@ -1,0 +1,487 @@
+From 69972cc41a796433f43b3cc2fbd11d4c38bd4204 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 2 Dec 2026 16:18:43 -0700
+Subject: [PATCH 3/7] Retry distinct pool addresses within one budget and
+ unblock the Wi-Fi event loop
+
+---
+ components/connect/connect.c                |  42 ++++-
+ components/stratum/include/stratum_socket.h |  19 +-
+ components/stratum/stratum_socket.c         | 186 ++++++++------------
+ main/tasks/protocol_coordinator.c           |   8 +-
+ tools/host-tests/socket-stubs/esp_err.h     |   2 +
+ tools/host-tests/socket-stubs/esp_log.h     |   2 +
+ tools/host-tests/socket-stubs/esp_netif.h   |   3 +
+ tools/host-tests/socket-stubs/lwip/netdb.h  |   3 +
+ tools/host-tests/stubs/esp_transport.h      |   1 +
+ tools/host-tests/test_pool_addresses.c      |  43 +++++
+ 10 files changed, 166 insertions(+), 143 deletions(-)
+ create mode 100644 tools/host-tests/socket-stubs/esp_err.h
+ create mode 100644 tools/host-tests/socket-stubs/esp_log.h
+ create mode 100644 tools/host-tests/socket-stubs/esp_netif.h
+ create mode 100644 tools/host-tests/socket-stubs/lwip/netdb.h
+ create mode 100644 tools/host-tests/test_pool_addresses.c
+
+diff --git a/components/connect/connect.c b/components/connect/connect.c
+index 1a3c3da..a23ea26 100644
+--- a/components/connect/connect.c
++++ b/components/connect/connect.c
+@@ -59,6 +59,14 @@
+ static const char * TAG = "connect";
+ 
+ static TimerHandle_t ip_acquire_timer = NULL;
++ESP_EVENT_DEFINE_BASE(POOL_WIFI_RETRY);
++static TimerHandle_t retry_timer;
++static bool retry_pending;  // default event loop owns this flag
++static void post_wifi_retry(TimerHandle_t timer)
++{
++    if (esp_event_post(POOL_WIFI_RETRY, 0, NULL, 0, 0) != ESP_OK)
++        xTimerReset(timer, 0);
++}
+ 
+ static bool is_scanning = false;
+ static uint16_t ap_number = 0;
+@@ -388,6 +396,13 @@ static void ip_timeout_callback(TimerHandle_t xTimer)
+ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event_id, void * event_data)
+ {
+     GlobalState *GLOBAL_STATE = (GlobalState *)arg;
++    if (event_base == POOL_WIFI_RETRY) {
++        if (retry_pending && !clients_connected_to_ap) {
++            if (is_scanning) { if (retry_timer) xTimerReset(retry_timer, 0); }
++            else { retry_pending = false; if (!wifi_is_connected()) esp_wifi_connect(); }
++        }
++        return;
++    }
+     if (event_base == WIFI_EVENT)
+     {
+         if (event_id == WIFI_EVENT_SCAN_DONE) {
+@@ -411,6 +426,8 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
+         }
+ 
+         if (event_id == WIFI_EVENT_STA_CONNECTED) {
++            retry_pending = false;
++            if (retry_timer) xTimerStop(retry_timer, 0);
+             ESP_LOGI(TAG, "Acquiring IP...");
+             strcpy(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "Acquiring IP...");
+ 
+@@ -430,24 +447,28 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
+             }
+ 
+             ESP_LOGI(TAG, "Could not connect to '%.*s' [rssi %d]: reason %d", event->ssid_len, event->ssid, event->rssi, event->reason);
++            GLOBAL_STATE->SYSTEM_MODULE.is_connected = false;
+             if (clients_connected_to_ap > 0) {
++                retry_pending = true;
+                 ESP_LOGI(TAG, "Client(s) connected to AP, not retrying...");
+                 snprintf(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, sizeof(GLOBAL_STATE->SYSTEM_MODULE.wifi_status), "Config AP connected!");
+                 return;
+             }
+ 
+-            GLOBAL_STATE->SYSTEM_MODULE.is_connected = false;
+             wifi_softap_on();
+ 
+             snprintf(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, sizeof(GLOBAL_STATE->SYSTEM_MODULE.wifi_status), "%s (Error %d, retry #%d)", get_wifi_reason_string(event->reason), event->reason, s_retry_num);
+             ESP_LOGI(TAG, "Wi-Fi status: %s", GLOBAL_STATE->SYSTEM_MODULE.wifi_status);
+ 
+-            // Wait a little
+-            vTaskDelay(5000 / portTICK_PERIOD_MS);
+-
+-            s_retry_num++;
+-            ESP_LOGI(TAG, "Retrying Wi-Fi connection...");
+-            esp_wifi_connect();
++            // First loss: reconnect immediately. Repeated failures keep the
++            // five-second backoff without blocking the default IP event loop.
++            if (s_retry_num++ == 0) esp_wifi_connect();
++            else {
++                retry_pending = true;
++                if (!retry_timer) retry_timer = xTimerCreate("wifi-retry", pdMS_TO_TICKS(5000),
++                                                             pdFALSE, NULL, post_wifi_retry);
++                if (!retry_timer || xTimerReset(retry_timer, 0) != pdPASS) esp_wifi_connect();
++            }
+ 
+             if (ip_acquire_timer != NULL) {
+                 xTimerStop(ip_acquire_timer, 0);
+@@ -469,7 +490,11 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
+         }
+         
+         if (event_id == WIFI_EVENT_AP_STADISCONNECTED) {
+-            clients_connected_to_ap -= 1;
++            if (clients_connected_to_ap > 0) clients_connected_to_ap--;
++            if (!clients_connected_to_ap && retry_pending && !is_scanning && !wifi_is_connected()) {
++                retry_pending = false;
++                esp_wifi_connect();
++            }
+         }
+     }
+ 
+@@ -720,6 +745,7 @@ void wifi_init(GlobalState * GLOBAL_STATE)
+     ESP_ERROR_CHECK(esp_netif_init());
+     ESP_ERROR_CHECK(esp_event_loop_create_default());
+ 
++    ESP_ERROR_CHECK(esp_event_handler_register(POOL_WIFI_RETRY, 0, &event_handler, GLOBAL_STATE));
+     esp_event_handler_instance_t instance_any_id;
+     esp_event_handler_instance_t instance_got_ip;
+     esp_event_handler_instance_t instance_got_ip6;
+diff --git a/components/stratum/include/stratum_socket.h b/components/stratum/include/stratum_socket.h
+index d46fb2d..50c71ad 100644
+--- a/components/stratum/include/stratum_socket.h
++++ b/components/stratum/include/stratum_socket.h
+@@ -7,21 +7,10 @@
+ #include <lwip/sockets.h>
+ #include <lwip/netdb.h>
+ 
+-// Resolved pool address, including the textual host_ip (with IPv6 zone id when
+-// applicable) used for connecting and logging.
+-typedef struct {
+-    struct sockaddr_storage dest_addr;  // IPv4 or IPv6 address (with scope_id for IPv6)
+-    socklen_t addrlen;
+-    int addr_family;
+-    int ip_protocol;
+-    char host_ip[INET6_ADDRSTRLEN + 16];  // IPv6 address + zone identifier (e.g., "fe80::1%wlan0")
+-} stratum_connection_info_t;
+-
+-// Resolve a pool hostname:port into conn_info, preferring IPv4 then IPv6 and
+-// handling IPv6 link-local scope ids. Returns ESP_OK on success. Used by both
+-// the SV1 and SV2 tasks so DNS resolution stays non-blocking (the resolved IP
+-// is passed to esp_transport_connect instead of the hostname).
+-esp_err_t stratum_socket_resolve(const char *hostname, uint16_t port, stratum_connection_info_t *conn_info);
++// Resolve once at connect time. Each alternative gets a fresh transport.
++typedef esp_transport_handle_t (*stratum_transport_factory)(void *context);
++esp_transport_handle_t stratum_socket_connect_pool(const char *hostname, uint16_t port, int timeout_ms,
++    stratum_transport_factory create, void *context, int *connected_family);
+ 
+ // Apply the common pool-socket options (timeouts, TCP_NODELAY, keepalive) used
+ // by both the SV1 and SV2 stratum tasks.
+diff --git a/components/stratum/stratum_socket.c b/components/stratum/stratum_socket.c
+index a9eb8b7..8650d40 100644
+--- a/components/stratum/stratum_socket.c
++++ b/components/stratum/stratum_socket.c
+@@ -2,139 +2,91 @@
+ 
+ #include "esp_log.h"
+ #include "esp_netif.h"
++#include "esp_timer.h"
+ 
+ #include <errno.h>
+ #include <inttypes.h>
+ #include <stdio.h>
++#include <stdbool.h>
+ #include <string.h>
+ 
+ static const char *TAG = "stratum_socket";
+ 
+-esp_err_t stratum_socket_resolve(const char *hostname, uint16_t port, stratum_connection_info_t *conn_info)
+-{
+-    // Input validation
+-    if (hostname == NULL || conn_info == NULL) {
+-        return ESP_ERR_INVALID_ARG;
+-    }
+-    if (port == 0) {
+-        ESP_LOGE(TAG, "Invalid port: 0");
+-        return ESP_ERR_INVALID_ARG;
+-    }
+-
+-    char port_str[6];
+-    snprintf(port_str, sizeof(port_str), "%u", port);
+-
+-    ESP_LOGD(TAG, "Resolving address for %s:%u", hostname, port);
+-
+-    struct addrinfo hints = {
+-        .ai_family   = AF_UNSPEC,
+-        .ai_socktype = SOCK_STREAM,
+-        .ai_protocol = IPPROTO_TCP,
+-        .ai_flags    = AI_NUMERICSERV
+-    };
+-
+-    // getaddrinfo() maps to esp_getaddrinfo() when CONFIG_LWIP_USE_ESP_GETADDRINFO
+-    // is enabled (as it is in the firmware), which resolves AF_UNSPEC into both
+-    // IPv4 and IPv6. Using the standard name keeps this component buildable under
+-    // the default lwip config too (e.g. the unit-test build).
+-    struct addrinfo *res = NULL;
+-    int gai_err = getaddrinfo(hostname, port_str, &hints, &res);
+-    if (gai_err != 0 || res == NULL) {
+-        ESP_LOGE(TAG, "DNS resolution failed for %s:%u (error: %d)", hostname, port, gai_err);
+-        return ESP_ERR_NOT_FOUND;
+-    }
++enum { POOL_ADDRESS_LIMIT = 3 };
++typedef struct { char ip[INET6_ADDRSTRLEN + 16]; int family; } pool_address;
+ 
+-    // Initialize connection info
+-    memset(conn_info, 0, sizeof(*conn_info));
+-    conn_info->addr_family = AF_UNSPEC;
+-
+-    // Preferred order: IPv4 first, then IPv6
+-    const int preferred_families[] = { AF_INET, AF_INET6 };
+-    const size_t num_families = sizeof(preferred_families) / sizeof(preferred_families[0]);
+-
+-    const struct addrinfo *selected = NULL;
+-
+-    for (size_t i = 0; i < num_families && selected == NULL; i++) {
+-        int family = preferred_families[i];
+-
+-        for (const struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+-            if (p->ai_family == family) {
+-                selected = p;
+-                break;
++static bool add_address(pool_address *addrs, unsigned *n, const struct addrinfo *p)
++{
++    if (!p->ai_addr || *n >= POOL_ADDRESS_LIMIT) return false;
++    const void *src;
++    uint32_t zone = 0;
++    if (p->ai_family == AF_INET && p->ai_addrlen >= sizeof(struct sockaddr_in)) {
++        src = &((const struct sockaddr_in *)p->ai_addr)->sin_addr;
++    } else if (p->ai_family == AF_INET6 && p->ai_addrlen >= sizeof(struct sockaddr_in6)) {
++        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)p->ai_addr;
++        src = &a->sin6_addr;
++        if (IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr)) {
++            zone = a->sin6_scope_id;
++            if (!zone) {
++                esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
++                int idx = sta ? esp_netif_get_netif_impl_index(sta) : 0;
++                if (idx <= 0) return false;
++                zone = (uint32_t)idx;
+             }
+         }
+-    }
+-
+-    if (selected == NULL) {
+-        ESP_LOGE(TAG, "No supported address family (IPv4 or IPv6) found for %s", hostname);
+-        freeaddrinfo(res);
+-        return ESP_ERR_NOT_SUPPORTED;
+-    }
+-
+-    // Copy selected address
+-    memcpy(&conn_info->dest_addr, selected->ai_addr, selected->ai_addrlen);
+-    conn_info->addrlen     = selected->ai_addrlen;
+-    conn_info->addr_family = selected->ai_family;
+-    conn_info->ip_protocol = (selected->ai_family == AF_INET) ? IPPROTO_IP : IPPROTO_IPV6;
+-
+-    // Handle IPv6 link-local scope ID if needed
+-    if (selected->ai_family == AF_INET6) {
+-        struct sockaddr_in6 *addr6 = (struct sockaddr_in6 *)&conn_info->dest_addr;
+-
+-        if (IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr)) {
+-            if (addr6->sin6_scope_id == 0) {
+-                ESP_LOGW(TAG, "Link-local IPv6 address without scope ID - attempting to set from WiFi STA interface");
++    } else return false;
++    pool_address *a = addrs + *n;
++    if (!inet_ntop(p->ai_family, src, a->ip, sizeof(a->ip))) return false;
++    if (zone) {
++        size_t used = strlen(a->ip);
++        snprintf(a->ip + used, sizeof(a->ip) - used, "%%%" PRIu32, zone);
++    }
++    for (unsigned i = 0; i < *n; i++) if (!strcmp(addrs[i].ip, a->ip)) return false;
++    a->family = p->ai_family;
++    ++*n;
++    return true;
++}
+ 
+-                esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+-                if (netif) {
+-                    int index = esp_netif_get_netif_impl_index(netif);
+-                    if (index >= 0) {
+-                        addr6->sin6_scope_id = (uint32_t)index;
+-                        ESP_LOGI(TAG, "Set IPv6 scope_id to interface index: %lu", (unsigned long)addr6->sin6_scope_id);
+-                    } else {
+-                        ESP_LOGW(TAG, "Failed to get valid interface index for WIFI_STA_DEF");
+-                    }
+-                } else {
+-                    ESP_LOGW(TAG, "Could not get netif handle for WIFI_STA_DEF");
+-                }
+-            } else {
+-                ESP_LOGI(TAG, "Link-local IPv6 address with existing scope_id: %lu", (unsigned long)addr6->sin6_scope_id);
+-            }
++esp_transport_handle_t stratum_socket_connect_pool(const char *hostname, uint16_t port, int timeout_ms,
++    stratum_transport_factory create, void *context, int *connected_family)
++{
++    if (!hostname || !hostname[0] || !port || !create || timeout_ms <= 0) return NULL;
++    struct addrinfo hints = {.ai_family=AF_UNSPEC, .ai_socktype=SOCK_STREAM, .ai_protocol=IPPROTO_TCP, .ai_flags=AI_NUMERICSERV};
++    struct addrinfo *res = NULL;
++    char service[6];
++    snprintf(service, sizeof(service), "%u", port);
++    if (getaddrinfo(hostname, service, &hints, &res) != 0 || !res) return NULL;
++    pool_address addresses[POOL_ADDRESS_LIMIT];
++    unsigned count = 0;
++    // Prefer IPv4, but reserve an opportunity for IPv6 when both exist.
++    for (unsigned pass = 0; pass < 3 && count < POOL_ADDRESS_LIMIT; ++pass) {
++        for (const struct addrinfo *a = res; a && count < POOL_ADDRESS_LIMIT; a = a->ai_next) {
++            if (pass < 2 && a->ai_family != (pass == 0 ? AF_INET : AF_INET6)) continue;
++            if (add_address(addresses, &count, a) && pass < 2) break;
+         }
+     }
+-
+-    const void *src_addr;
+-    int af = conn_info->addr_family;
+-
+-    if (af == AF_INET) {
+-        struct sockaddr_in *addr4 = (struct sockaddr_in *)&conn_info->dest_addr;
+-        src_addr = &addr4->sin_addr;
+-    } else {
+-        struct sockaddr_in6 *addr6 = (struct sockaddr_in6 *)&conn_info->dest_addr;
+-        src_addr = &addr6->sin6_addr;
+-    }
+-
+-    // Convert resolved address to string for logging and storage
+-    if (inet_ntop(af, src_addr, conn_info->host_ip, sizeof(conn_info->host_ip)) == NULL) {
+-        ESP_LOGW(TAG, "inet_ntop failed (errno: %d)", errno);
+-        snprintf(conn_info->host_ip, sizeof(conn_info->host_ip), "[invalid %s addr]",
+-                 (af == AF_INET) ? "IPv4" : "IPv6");
+-    } else if (af == AF_INET6) {
+-        struct sockaddr_in6 *addr6 = (struct sockaddr_in6 *)&conn_info->dest_addr;
+-        if (IN6_IS_ADDR_LINKLOCAL(&addr6->sin6_addr) && addr6->sin6_scope_id != 0) {
+-            char zone[16];
+-            snprintf(zone, sizeof(zone), "%%%" PRIu32, addr6->sin6_scope_id);
+-            strncat(conn_info->host_ip, zone,
+-                    sizeof(conn_info->host_ip) - strlen(conn_info->host_ip) - 1);
+-            // Ensure null termination
+-            conn_info->host_ip[sizeof(conn_info->host_ip) - 1] = '\0';
++    freeaddrinfo(res);
++    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
++    for (unsigned i = 0; i < count; ++i) {
++        esp_transport_handle_t t = create(context);
++        if (!t) return NULL;
++        int64_t left = deadline - esp_timer_get_time();
++        if (left > 0) {
++            int ms = (int)((left + 999) / 1000);
++            int reserve = (int)(count - i - 1) * 1000;
++            if (reserve) ms = ms > reserve ? ms - reserve : (ms + (int)(count - i) - 1) / (int)(count - i);
++            if (esp_transport_connect(t, addresses[i].ip, port, ms) == ESP_OK) {
++                if (connected_family) *connected_family = addresses[i].family;
++                stratum_socket_set_options(t);
++                return t;
++            }
+         }
++        esp_transport_close(t);
++        esp_transport_destroy(t);
++        if (left <= 0) break;
+     }
+-
+-    ESP_LOGI(TAG, "Resolved %s:%u → %s", hostname, port, conn_info->host_ip);
+-
+-    freeaddrinfo(res);
+-    return ESP_OK;
++    ESP_LOGW(TAG, "Could not reach %s:%u using its resolved addresses", hostname, port);
++    return NULL;
+ }
+ 
+ void stratum_socket_set_options(esp_transport_handle_t transport)
+diff --git a/main/tasks/protocol_coordinator.c b/main/tasks/protocol_coordinator.c
+index 643b170..3bce3e3 100644
+--- a/main/tasks/protocol_coordinator.c
++++ b/main/tasks/protocol_coordinator.c
+@@ -62,8 +62,9 @@ static void on_station_ip(void *arg, esp_event_base_t base, int32_t id, void *da
+     if (!atomic_load(&s_recovery_armed)) return;
+     if (id == IP_EVENT_GOT_IP6) {
+         const ip_event_got_ip6_t *ip = data;
+-        if (!ip || ip->esp_netif != esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") ||
+-            esp_netif_ip6_get_addr_type(&ip->ip6_info.ip) == ESP_IP6_ADDR_IS_LINK_LOCAL) return;
++        if (!ip || ip->esp_netif != esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")) return;
++        esp_ip6_addr_type_t type = esp_netif_ip6_get_addr_type(&ip->ip6_info.ip);
++        if (type != ESP_IP6_ADDR_IS_GLOBAL && type != ESP_IP6_ADDR_IS_UNIQUE_LOCAL) return;
+     } else if (id != IP_EVENT_STA_GOT_IP) return;
+     if (!atomic_exchange(&s_recovery_armed, false)) return;
+     coordinator_event_t event = COORD_EVENT_IP_READY;
+@@ -346,7 +347,8 @@ static void do_heartbeat_probe(GlobalState *gs)
+         ESP_LOGD(TAG, "Primary pool has not qualified yet");
+         return;
+     }
+-    if (gs->SYSTEM_MODULE.use_fallback_stratum || !wifi_is_connected() || share_sender_candidate_busy()) {
++    if (gs->SYSTEM_MODULE.use_fallback_stratum || !wifi_is_connected() ||
++        !share_sender_try_handoff(gs, s_running_protocol == STRATUM_PROTOCOL_V2)) {
+         if (standby) xTaskNotify(standby, 0, eSetValueWithOverwrite);
+         return;
+     }
+diff --git a/tools/host-tests/socket-stubs/esp_err.h b/tools/host-tests/socket-stubs/esp_err.h
+new file mode 100644
+index 0000000..22fe468
+--- /dev/null
++++ b/tools/host-tests/socket-stubs/esp_err.h
+@@ -0,0 +1,2 @@
++#define ESP_OK 0
++typedef int esp_err_t;
+diff --git a/tools/host-tests/socket-stubs/esp_log.h b/tools/host-tests/socket-stubs/esp_log.h
+new file mode 100644
+index 0000000..4a1f3e0
+--- /dev/null
++++ b/tools/host-tests/socket-stubs/esp_log.h
+@@ -0,0 +1,2 @@
++#define ESP_LOGE(tag,...) ((void)(tag))
++#define ESP_LOGW(tag,...) ((void)(tag))
+diff --git a/tools/host-tests/socket-stubs/esp_netif.h b/tools/host-tests/socket-stubs/esp_netif.h
+new file mode 100644
+index 0000000..6add57a
+--- /dev/null
++++ b/tools/host-tests/socket-stubs/esp_netif.h
+@@ -0,0 +1,3 @@
++typedef int esp_netif_t;
++esp_netif_t *esp_netif_get_handle_from_ifkey(const char*);
++int esp_netif_get_netif_impl_index(esp_netif_t*);
+diff --git a/tools/host-tests/socket-stubs/lwip/netdb.h b/tools/host-tests/socket-stubs/lwip/netdb.h
+new file mode 100644
+index 0000000..04ccdc5
+--- /dev/null
++++ b/tools/host-tests/socket-stubs/lwip/netdb.h
+@@ -0,0 +1,3 @@
++#include <netdb.h>
++#include <arpa/inet.h>
++#include <netinet/tcp.h>
+diff --git a/tools/host-tests/stubs/esp_transport.h b/tools/host-tests/stubs/esp_transport.h
+index d7dea6c..6fff3ee 100644
+--- a/tools/host-tests/stubs/esp_transport.h
++++ b/tools/host-tests/stubs/esp_transport.h
+@@ -6,3 +6,4 @@ int esp_transport_close(esp_transport_handle_t);
+ int esp_transport_destroy(esp_transport_handle_t);
+ 
+ int esp_transport_read(esp_transport_handle_t, char *, int, int);
++int esp_transport_connect(esp_transport_handle_t,const char *,int,int);
+diff --git a/tools/host-tests/test_pool_addresses.c b/tools/host-tests/test_pool_addresses.c
+new file mode 100644
+index 0000000..d273c99
+--- /dev/null
++++ b/tools/host-tests/test_pool_addresses.c
+@@ -0,0 +1,43 @@
++#include "stratum_socket.h"
++#include "esp_netif.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static struct addrinfo records[4];
++static struct sockaddr_in addr4[2]; static struct sockaddr_in6 addr6;
++static int resolves, frees, creates, destroyed, attempts, success_at; static int64_t elapsed;
++static const char *expected[]={"192.0.2.1","fe80::1%3","192.0.2.2"};
++int __wrap_getaddrinfo(const char *name,const char *port,const struct addrinfo *h,struct addrinfo **out){
++    assert(!strcmp(name,"pool.example")&&!strcmp(port,"3336")&&h->ai_family==AF_UNSPEC);
++    resolves++;*out=records;return 0;
++}
++void __wrap_freeaddrinfo(struct addrinfo *r){assert(r==records);frees++;}
++int64_t esp_timer_get_time(void){return elapsed;}
++esp_netif_t *esp_netif_get_handle_from_ifkey(const char *name){static esp_netif_t net;assert(!strcmp(name,"WIFI_STA_DEF"));return &net;}
++int esp_netif_get_netif_impl_index(esp_netif_t*t){assert(t);return 3;}
++static void *make(void*ctx){assert(ctx==records);creates++;return records;}
++int esp_transport_connect(void*t,const char *ip,int port,int ms){
++    assert(t==records && port==3336 && ms>0 && !strcmp(ip,expected[attempts]));
++    elapsed+=(int64_t)ms*1000;return ++attempts==success_at?0:-1;
++}
++int esp_transport_close(void*t){assert(t==records);return 0;}
++int esp_transport_destroy(void*t){assert(t==records);destroyed++;return 0;}
++int esp_transport_get_socket(void*t){assert(t==records);return -1;}
++int main(void){
++    for(int i=0;i<2;i++){addr4[i].sin_family=AF_INET;inet_pton(AF_INET,expected[i*2],&addr4[i].sin_addr);}
++    addr6.sin6_family=AF_INET6;inet_pton(AF_INET6,"fe80::1",&addr6.sin6_addr);
++    for(int i=0;i<4;i++){
++        records[i].ai_family=i==0?AF_INET6:AF_INET;
++        records[i].ai_addr=i==0?(struct sockaddr*)&addr6:(struct sockaddr*)&addr4[i==3];
++        records[i].ai_addrlen=i==0?sizeof(addr6):sizeof(addr4[0]);
++        records[i].ai_next=i<3?&records[i+1]:NULL;
++    }
++    for(int k=1;k<=4;k++){
++        attempts=creates=destroyed=resolves=frees=0;elapsed=0;success_at=k;int family=0;
++        void*t=stratum_socket_connect_pool("pool.example",3336,5000,make,records,&family);
++        assert(!!t==(k<=3)&&resolves==1&&frees==1&&attempts==creates);
++        assert(destroyed==attempts-!!t&&elapsed<=5000000);
++        if(t)assert(family==(k==2?AF_INET6:AF_INET));
++    }
++    puts("PASS actual DNS/connect path: alternate IPs, deduplication, IPv6 scope, fresh handles, one shared 5s connection budget");
++}
+-- 
+2.56.1
+
