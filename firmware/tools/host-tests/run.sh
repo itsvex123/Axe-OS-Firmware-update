@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")/../.."
+build_dir=$(mktemp -d)
+trap 'rm -rf "$build_dir"' EXIT
+# LeakSanitizer cannot run in some traced/container environments. Address and
+# undefined-behavior checks remain enabled.
+export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
+flags=("${HOST_TEST_OPT:--O0}" -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -pthread -Itools/host-tests/stubs)
+gcc -Itools/host-tests/socket-stubs "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_socket.c tools/host-tests/test_pool_addresses.c -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo -o "$build_dir/pool_addresses"
+"$build_dir/pool_addresses"
+gcc "${flags[@]}" -Itools/host-tests/uart-stubs -Icomponents/asic/include components/asic/bm1370_rx.c components/asic/crc.c tools/host-tests/test_uart_recovery.c -o "$build_dir/uart"
+"$build_dir/uart"
+gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_write.c tools/host-tests/test_stratum_write.c -o "$build_dir/write"
+"$build_dir/write"
+gcc "${flags[@]}" -Imain main/work_queue.c tools/host-tests/test_work_queue.c -Wl,--wrap=clock_gettime -Wl,--wrap=pthread_cond_timedwait -o "$build_dir/queue"
+"$build_dir/queue"
+gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_v1_transport.c tools/host-tests/test_stratum_v1_transport.c -o "$build_dir/v1_transport"
+timeout 20 "$build_dir/v1_transport"
+gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_v1_transport.c tools/host-tests/test_job_latency.c -o "$build_dir/job_latency"
+"$build_dir/job_latency"
+gcc "${flags[@]}" -Imain/tasks main/tasks/mining_health.c tools/host-tests/test_health.c -lm -o "$build_dir/health"
+"$build_dir/health"
+gcc -Itools/host-tests/power-stubs "${flags[@]}" -Icomponents/asic/include -Imain/power components/asic/pll.c components/asic/frequency_transition_bmXX.c tools/host-tests/test_power.c -lm -o "$build_dir/power"
+"$build_dir/power"
+gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/version_mask.c tools/host-tests/test_version_mask.c -o "$build_dir/mask"
+"$build_dir/mask"
+gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_reader.c tools/host-tests/test_reader.c -fno-builtin-memmove -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=memmove -o "$build_dir/reader"
+"$build_dir/reader"
+gcc -Itools/host-tests/monitor-stubs "${flags[@]}" -Imain/tasks main/tasks/hashrate_monitor_task.c main/tasks/mining_health.c tools/host-tests/test_monitor.c -lm -o "$build_dir/monitor"
+"$build_dir/monitor"
+gcc "${flags[@]}" -Imain -Imain/tasks main/work_queue.c tools/host-tests/test_fresh_work.c -o "$build_dir/fresh"
+"$build_dir/fresh"
+gcc -Itools/host-tests/share-stubs "${flags[@]}" -Icomponents/stratum/include -Imain -Imain/tasks \
+  components/stratum/stratum_format.c components/stratum/mining_target.c main/tasks/share_sender.c tools/host-tests/test_share_sender.c -o "$build_dir/share_sender"
+"$build_dir/share_sender"
+python3 tools/host-tests/test_r2.py
+python3 tools/host-tests/test_pool_settings.py
+python3 tools/host-tests/test_dispatch.py
+python3 tools/host-tests/test_failback.py
+
+python3 tools/host-tests/test_coordinator.py
+python3 tools/host-tests/test_checkpoints.py
+if [ -n "${VEX_CJSON_DIR:-}" ] || [ -f managed_components/espressif__cjson/cJSON/cJSON.c ]; then
+    python3 tools/host-tests/test_v1_handoff.py
+fi
+python3 tools/host-tests/test_gamma_tx.py
+python3 tools/host-tests/test_manual_controls.py
+python3 tools/host-tests/test_voltage_commands.py

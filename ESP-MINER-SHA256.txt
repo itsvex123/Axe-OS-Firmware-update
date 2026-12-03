@@ -1,0 +1,1 @@
+31e2ebaf1e3abbb9efac91d64a84eed4f20f9b8bb8f00407ab54ba2ac40ea7a9  esp-miner.bin

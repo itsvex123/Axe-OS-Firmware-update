@@ -1,0 +1,47 @@
+esptool v5.3.0
+Image size: 2726272 bytes
+
+ESP32-S3 Image Header
+=====================
+Image version: 1
+Entry point: 0x40375a08
+Segments: 6
+Flash size: 16MB
+Flash freq: 80m
+Flash mode: DIO
+
+ESP32-S3 Extended Image Header
+==============================
+WP pin: 0xee (disabled)
+Flash pins drive settings: clk_drv: 0x0, q_drv: 0x0, d_drv: 0x0, cs0_drv: 0x0, hd_drv: 0x0, wp_drv: 0x0
+Chip ID: 9 (ESP32-S3)
+Minimal chip revision: v0.0, (legacy min_rev = 0)
+Maximal chip revision: v0.99
+
+Segments Information
+====================
+Segment   Length   Load addr   File offs  Memory types
+-------  -------  ----------  ----------  ------------
+      0  0x118164  0x3c160020  0x00000018  DROM
+      1  0x06b80  0x3fc9f700  0x00118184  BYTE_ACCESSIBLE, MEM_INTERNAL, DRAM
+      2  0x01304  0x40374000  0x0011ed0c  MEM_INTERNAL, IRAM
+      3  0x15f594  0x42000020  0x00120018  IROM
+      4  0x1a36c  0x40375304  0x0027f5b4  MEM_INTERNAL, IRAM
+      5  0x00024  0x50000000  0x00299928  RTC_DATA
+
+ESP32-S3 Image Footer
+=====================
+Checksum: 0x6f (valid)
+Validation hash: 68a217ba6753f2851145efc7bb6f0ecb091eca793b88e68c8e70c40ac9a790f1 (valid)
+
+Application Information
+=======================
+Project name: esp-miner
+App version: v2.15.4-vex-mod-dual-audit5
+Compile time: Dec  3 2026 10:48:16
+ELF file SHA256: ba68718439621882a16a5681bd7c2427ba5b6c4d14922770aa47e6d0c9596313
+ESP-IDF: v6.0.2
+Minimal eFuse block revision: 0.0
+Maximal eFuse block revision: 1.99
+MMU page size: 64 KB
+Secure version: 0

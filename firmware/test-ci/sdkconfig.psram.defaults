@@ -1,0 +1,5 @@
+# Exercise the same GCC atomics workaround as the production 601 build.
+# QEMU emulates quad PSRAM. The actual firmware keeps its octal configuration.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_SPEED_80M=y

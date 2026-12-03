@@ -1,0 +1,39 @@
+Executing action: size
+Running ninja in directory /src/build
+Executing "ninja all"...
+[1/4] cd /src/build && /opt/esp/python_env/idf6.0_py3.12_env/bin/python /opt/esp/idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app /src/build/partition_table/partition-table.bin /src/build/esp-miner.bin
+esp-miner.bin binary size 0x299980 bytes. Smallest app partition is 0x400000 bytes. 0x166680 bytes (35%) free.
+[2/4] Performing build step for 'bootloader'
+[1/1] cd /src/build/bootloader && /opt/esp/python_env/idf6.0_py3.12_env/bin/python /opt/esp/idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 /src/build/bootloader/bootloader.bin
+Bootloader binary size 0x5810 bytes. 0x27f0 bytes (31%) free.
+[3/4] No install step for 'bootloader'
+[4/4] Completed 'bootloader'
+Running ninja in directory /src/build
+Executing "ninja size"...
+[0/1] cd /src/build && /opt/esp/tools/cmake/4.0.3/bin/cmake -D "IDF_SIZE_TOOL=/opt/esp/python_env/idf6.0_py3.12_env/bin/python;-m;esp_idf_size" -D MAP_FILE=/src/build/esp-miner.map -D OUTPUT_JSON= -P /opt/esp/idf/tools/cmake/run_size_tool.cmake
+                            Memory Type Usage Summary                             
+┏━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
+┃ Memory Type/Section ┃ Used [bytes] ┃ Used [%] ┃ Remain [bytes] ┃ Total [bytes] ┃
+┡━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
+│ Flash Code          │      1439124 │          │                │               │
+│    .text            │      1439124 │          │                │               │
+│ Flash Data          │      1147236 │          │                │               │
+│    .rodata          │      1146960 │          │                │               │
+│    .appdesc         │          256 │          │                │               │
+│    .tdata           │           20 │          │                │               │
+│ External RAM        │       539812 │          │                │               │
+│    .ext_ram_noinit  │       524304 │          │                │               │
+│    .bss             │        15508 │          │                │               │
+│ DIRAM               │       170972 │    50.03 │         170788 │        341760 │
+│    .text            │        95855 │    28.05 │                │               │
+│    .bss             │        45120 │     13.2 │                │               │
+│    .data            │        27517 │     8.05 │                │               │
+│    .noinit          │         2480 │     0.73 │                │               │
+│ IRAM                │        16384 │    100.0 │              0 │         16384 │
+│    .text            │        15356 │    93.73 │                │               │
+│    .vectors         │         1028 │     6.27 │                │               │
+│ RTC SLOW            │           36 │     0.44 │           8156 │          8192 │
+│    .force_slow      │           36 │     0.44 │                │               │
+│ RTC FAST            │           24 │     0.29 │           8168 │          8192 │
+│    .rtc_reserved    │           24 │     0.29 │                │               │
+└─────────────────────┴──────────────┴──────────┴────────────────┴───────────────┘
