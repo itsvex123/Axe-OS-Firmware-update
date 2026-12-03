@@ -1,0 +1,49 @@
+From 5236a91abd764dafac82c5fc2a3d6ad869e1ba26 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 2 Dec 2026 22:20:01 -0700
+Subject: [PATCH 8/9] Exercise transport lease rejection outside the mutex and
+ bound regression runtime
+
+---
+ tools/host-tests/run.sh                      | 4 +++-
+ tools/host-tests/test_stratum_v1_transport.c | 2 +-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/tools/host-tests/run.sh b/tools/host-tests/run.sh
+index d138cc2..a3d9673 100644
+--- a/tools/host-tests/run.sh
++++ b/tools/host-tests/run.sh
+@@ -16,7 +16,7 @@ gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_write.
+ gcc "${flags[@]}" -Imain main/work_queue.c tools/host-tests/test_work_queue.c -Wl,--wrap=clock_gettime -Wl,--wrap=pthread_cond_timedwait -o "$build_dir/queue"
+ "$build_dir/queue"
+ gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_v1_transport.c tools/host-tests/test_stratum_v1_transport.c -o "$build_dir/v1_transport"
+-"$build_dir/v1_transport"
++timeout 20 "$build_dir/v1_transport"
+ gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_v1_transport.c tools/host-tests/test_job_latency.c -o "$build_dir/job_latency"
+ "$build_dir/job_latency"
+ gcc "${flags[@]}" -Imain/tasks main/tasks/mining_health.c tools/host-tests/test_health.c -lm -o "$build_dir/health"
+@@ -45,3 +45,5 @@ if [ -n "${VEX_CJSON_DIR:-}" ] || [ -f managed_components/espressif__cjson/cJSON
+     python3 tools/host-tests/test_v1_handoff.py
+ fi
+ python3 tools/host-tests/test_gamma_tx.py
++python3 tools/host-tests/test_manual_controls.py
++python3 tools/host-tests/test_voltage_commands.py
+diff --git a/tools/host-tests/test_stratum_v1_transport.c b/tools/host-tests/test_stratum_v1_transport.c
+index 2e12347..8e9bf75 100644
+--- a/tools/host-tests/test_stratum_v1_transport.c
++++ b/tools/host-tests/test_stratum_v1_transport.c
+@@ -61,10 +61,10 @@ int main(void) {
+     stratum_v1_transport_guard_publish_locked(&guard,(void *)42);
+     uint32_t second_generation = stratum_v1_transport_guard_generation_locked(&guard);
+     assert(second_generation != first_generation);
+-    assert(!stratum_v1_transport_guard_acquire_session(&guard, first_generation));
+     assert(!stratum_v1_transport_guard_matches_locked(&guard,first_generation));
+     assert(stratum_v1_transport_guard_matches_locked(&guard,second_generation));
+     stratum_v1_transport_guard_unlock(&guard);
++    assert(!stratum_v1_transport_guard_acquire_session(&guard, first_generation));
+     atomic_store(&finish_share,0);
+     pthread_create(&a,NULL,share,NULL);
+     while (!atomic_load(&in_share)) { struct timespec ts={0,1000000}; nanosleep(&ts,NULL); }
+-- 
+2.56.1
+

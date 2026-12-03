@@ -3,6 +3,9 @@ on:
   push:
     branches: [vex/dual-audit5]
     paths: ['audit5/source.lock']
+concurrency:
+  group: gamma-601-dual-audit5
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -43,7 +46,7 @@ jobs:
           test "$(stat -c %s build/esp-miner.bin)" -le 4194304
           grep -F "$(cat version.txt)" /evidence/image-info.txt
           test -f managed_components/espressif__cjson/cJSON/cJSON.c
-          for opt in -O0 -O2; do HOST_TEST_OPT="$opt" bash tools/host-tests/run.sh > "/evidence/host$opt.txt" 2>&1 || { tail -80 "/evidence/host$opt.txt"; exit 1; }; done
+          for opt in -O0 -O2; do HOST_TEST_OPT="$opt" timeout 300 bash tools/host-tests/run.sh > "/evidence/host$opt.txt" 2>&1 || { tail -80 "/evidence/host$opt.txt"; exit 1; }; done
           (cd test-ci && idf.py -B /src/test-ci/build-audit -D SDKCONFIG=/src/test-ci/sdkconfig.audit build) > /evidence/test-build.log 2>&1 || { tail -100 /evidence/test-build.log; exit 1; }
           python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa
           apt-get update -qq && apt-get install -y -qq libslirp0
@@ -89,6 +92,8 @@ jobs:
         cp evidence/image-info.txt evidence/hot-path.txt evidence/size.txt evidence/host-O?.txt evidence/qemu-summary.txt evidence/qemu-uart.log audit5/verification/
         git config user.name 'github-actions[bot]'
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-        git add esp-miner.bin ESP-MINER-SHA256.txt audit5/verification
+        git add -f esp-miner.bin ESP-MINER-SHA256.txt audit5/verification
+        expected=$(cut -d" " -f1 evidence/ESP-MINER-SHA256.txt)
+        test "$(git cat-file blob :esp-miner.bin | sha256sum | cut -d" " -f1)" = "$expected"
         git commit -m "Publish tested Gamma 601 Audit 5 OTA and verification evidence"
         git push origin HEAD:refs/heads/vex/dual-audit5

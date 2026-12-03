@@ -1,0 +1,231 @@
+From 2655974b034a68d56d6ea6d06b3546bf22b653c0 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 2 Dec 2026 22:21:52 -0700
+Subject: [PATCH 9/9] Consume coalesced SV1 replies without moving tails and
+ test work deadlines on both protocols
+
+---
+ components/stratum/include/stratum_reader.h |  2 +-
+ components/stratum/stratum_reader.c         | 20 ++++++++++++-----
+ tools/host-tests/run.sh                     |  2 +-
+ tools/host-tests/test_failback.py           | 16 ++++++++++++-
+ tools/host-tests/test_reader.c              | 20 +++++++++++++++++
+ tools/host-tests/test_v1_handoff.py         | 25 ++++++++++++++++-----
+ 6 files changed, 71 insertions(+), 14 deletions(-)
+
+diff --git a/components/stratum/include/stratum_reader.h b/components/stratum/include/stratum_reader.h
+index 57c0f6b..c7c8687 100644
+--- a/components/stratum/include/stratum_reader.h
++++ b/components/stratum/include/stratum_reader.h
+@@ -5,7 +5,7 @@
+ // One reader per V1 task. The owner must reset it between connections.
+ #define STRATUM_LINE_LIMIT 65536u
+ #define STRATUM_LINE_TIMEOUT_MS 180000
+-typedef struct { char *data; size_t used, capacity; } stratum_reader;
++typedef struct { char *data; size_t used, capacity, start; } stratum_reader;
+ void stratum_reader_reset(stratum_reader *reader);
+ // Caller owns the returned line. NULL means discard session and reconnect.
+ char *stratum_reader_next(stratum_reader *reader, esp_transport_handle_t transport);
+diff --git a/components/stratum/stratum_reader.c b/components/stratum/stratum_reader.c
+index 7f29392..8e46f37 100644
+--- a/components/stratum/stratum_reader.c
++++ b/components/stratum/stratum_reader.c
+@@ -14,26 +14,34 @@ char *stratum_reader_next_until(stratum_reader *r, esp_transport_handle_t transp
+ {
+     const int64_t line_deadline_us = esp_timer_get_time() + (int64_t)STRATUM_LINE_TIMEOUT_MS * 1000;
+     if (!deadline_us || deadline_us > line_deadline_us) deadline_us = line_deadline_us;
++    size_t scanned = 0;
+     for (;;) {
+         const int64_t remaining_us = deadline_us - esp_timer_get_time();
+         if (remaining_us <= 0) break;
+-        char *newline = r->used ? memchr(r->data, '\n', r->used) : NULL;
++        // Bytes before scanned were already checked on an earlier partial read.
++        char *newline = r->used > scanned ? memchr(r->data + r->start + scanned, '\n', r->used - scanned) : NULL;
+         if (newline) {
+-            size_t len = (size_t)(newline - r->data);
++            size_t len = (size_t)(newline - (r->data + r->start));
+             char *line = malloc(len + 1);
+             if (!line) break;
+-            memcpy(line, r->data, len);
++            memcpy(line, r->data + r->start, len);
+             line[len] = 0;
+             r->used -= len + 1;
+-            memmove(r->data, newline + 1, r->used);
++            r->start = r->used ? r->start + len + 1 : 0;
+             return line;
+         }
+         // A trickle of incomplete bytes must not keep a dead pool alive.
+         if (r->used == STRATUM_LINE_LIMIT) break;
++        scanned = r->used;
+         int remaining_ms = (int)((remaining_us + 999) / 1000);
+         int timeout_ms = remaining_ms < 5000 ? remaining_ms : 5000;
+         size_t room = STRATUM_LINE_LIMIT - r->used;
+         size_t chunk = room < 1024 ? room : 1024;
++        if (r->start && r->capacity - (r->start + r->used) < chunk) {
++            // Compact the remaining partial line once when its tail needs space.
++            memmove(r->data, r->data + r->start, r->used);
++            r->start = 0;
++        }
+         if (r->capacity - r->used < chunk) {
+             size_t capacity = r->capacity ? r->capacity * 2 : 1024;
+             if (capacity > STRATUM_LINE_LIMIT) capacity = STRATUM_LINE_LIMIT;
+@@ -42,10 +50,10 @@ char *stratum_reader_next_until(stratum_reader *r, esp_transport_handle_t transp
+             r->data = data;
+             r->capacity = capacity;
+         }
+-        int bytes = esp_transport_read(transport, r->data + r->used, chunk, timeout_ms);
++        int bytes = esp_transport_read(transport, r->data + r->start + r->used, chunk, timeout_ms);
+         if (bytes < 0 || (size_t)bytes > chunk) break;
+         // JSON text cannot contain raw NUL. Avoid silent truncation/concatenation.
+-        if (bytes && memchr(r->data + r->used, 0, bytes)) break;
++        if (bytes && memchr(r->data + r->start + r->used, 0, bytes)) break;
+         r->used += bytes;
+     }
+     stratum_reader_reset(r);
+diff --git a/tools/host-tests/run.sh b/tools/host-tests/run.sh
+index a3d9673..0931a97 100644
+--- a/tools/host-tests/run.sh
++++ b/tools/host-tests/run.sh
+@@ -25,7 +25,7 @@ gcc -Itools/host-tests/power-stubs "${flags[@]}" -Icomponents/asic/include -Imai
+ "$build_dir/power"
+ gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/version_mask.c tools/host-tests/test_version_mask.c -o "$build_dir/mask"
+ "$build_dir/mask"
+-gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_reader.c tools/host-tests/test_reader.c -Wl,--wrap=malloc -Wl,--wrap=realloc -o "$build_dir/reader"
++gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_reader.c tools/host-tests/test_reader.c -fno-builtin-memmove -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=memmove -o "$build_dir/reader"
+ "$build_dir/reader"
+ gcc -Itools/host-tests/monitor-stubs "${flags[@]}" -Imain/tasks main/tasks/hashrate_monitor_task.c main/tasks/mining_health.c tools/host-tests/test_monitor.c -lm -o "$build_dir/monitor"
+ "$build_dir/monitor"
+diff --git a/tools/host-tests/test_failback.py b/tools/host-tests/test_failback.py
+index ebe549a..dfc8ca7 100644
+--- a/tools/host-tests/test_failback.py
++++ b/tools/host-tests/test_failback.py
+@@ -128,7 +128,7 @@ static int sv2_noise_recv(sv2_noise_ctx_t *n,esp_transport_handle_t t,uint8_t *h
+         return -1;
+     }
+     ticks+=time_per_frame;
+-    if (deadline&&ticks>deadline) return -1;
++    if (deadline&&ticks>deadline) {if(exhaust_sets_stop)stop=true;return -1;}
+     Frame *f=&frames[frame_pos++];
+     sv2_encode_frame_header(hdr,f->flags,f->type,f->len);
+     memcpy(buf,f->buf,f->len);*len=f->len;n->recv++;
+@@ -242,6 +242,20 @@ int main(void)
+         if(!ext)assert(g.SYSTEM_MODULE.shares_accepted==10 && rejected==1 && g.SYSTEM_MODULE.response_share_batch==10);
+         teardown(&g);
+     }
++    for(unsigned invalid=0;invalid<2;invalid++) {
++        GlobalState g={0};init(&g,false);setup(false,1,4);
++        future(false,42,11);activate_job(12,42,0x1d00ffff);
++        stratum_v2_prepared_t*p=stratum_v2_prepare(&g,false);assert(p&&p->work);
++        if (invalid) activate_job(12,999,0x1d00ffff);
++        for(unsigned i=0;i<12;i++)frame(99,0,0);
++        time_per_frame=5000000;exhaust_sets_stop=true;
++        stratum_v2_run(&g,p);
++        assert(g.SYSTEM_MODULE.work_received==1);
++        if(invalid)assert(last_deadline && frame_pos<frame_count);
++        else assert(!last_deadline && frame_pos==frame_count);
++        teardown(&g);
++    }
++    puts("PASS SV2: control traffic with valid work is allowed; control traffic after an unusable new tip expires at the original deadline");
+     for(unsigned cfg=0;cfg<3;cfg++){
+         bool permanent=false;char why[96];uint8_t buf[64]={0};
+         const char *code=cfg==0?"invalid-user-identity":cfg==1?"server-busy":"invalid-user-identity";
+diff --git a/tools/host-tests/test_reader.c b/tools/host-tests/test_reader.c
+index 1055216..1619739 100644
+--- a/tools/host-tests/test_reader.c
++++ b/tools/host-tests/test_reader.c
+@@ -4,6 +4,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++static size_t bytes_moved;
++void *__real_memmove(void *,const void *,size_t);
++void *__wrap_memmove(void *to,const void *from,size_t n) {bytes_moved+=n;return __real_memmove(to,from,n);}
+ static int64_t now;
+ static const char *input;
+ static size_t left;
+@@ -44,6 +47,23 @@ int main(void) {
+  char *large=malloc(STRATUM_LINE_LIMIT+1);assert(large);memset(large,'x',STRATUM_LINE_LIMIT+1);
+  setup(large,STRATUM_LINE_LIMIT+1);assert(!stratum_reader_next(&r,(void*)1));assert(left==1&&r.data==NULL);
+  large[STRATUM_LINE_LIMIT-1]='\n';setup(large,STRATUM_LINE_LIMIT);char *line=stratum_reader_next(&r,(void*)1);assert(line&&strlen(line)==STRATUM_LINE_LIMIT-1);free(line);free(large);stratum_reader_reset(&r);
++ // Exactly 1 KiB of SV1 replies in one network read, including their newlines.
++ char burst[1024];const char ack[]="{\"id\":16,\"result\":true,\"x\":\"0\"}"; // 31 bytes before newline
++ assert(sizeof(ack)==32);
++ for(size_t i=0;i<sizeof(burst);i+=32){memcpy(burst+i,ack,31);burst[i+31]='\n';}
++ setup(burst,sizeof(burst));bytes_moved=0;
++ for(unsigned i=0;i<32;i++) expect(&r,ack);
++ printf("SV1 burst: 32 replies / %u network read(s) / %zu bytes moved to compact tails\n",calls,bytes_moved);
++ assert(calls==1);
++#ifndef MEASURE_BASELINE
++ assert(bytes_moved==0);
++#endif
++ stratum_reader_reset(&r);
++ // The long line begins at the end of a batch and crosses a buffer growth.
++ char mixed[2060];memset(mixed,'z',sizeof(mixed));
++ mixed[0]='x';mixed[1]='\n';mixed[2056]='\n';mixed[2057]='y';mixed[2058]='\n';
++ setup(mixed,2059);expect(&r,"x");line=stratum_reader_next(&r,(void*)1);
++ assert(line&&strlen(line)==2054&&strspn(line,"z")==2054);free(line);expect(&r,"y");stratum_reader_reset(&r);
+  setup("fresh\n",6);expect(&r,"fresh");stratum_reader_reset(&r);stratum_reader_reset(&r);
+  for(unsigned failure=1;failure<=2;failure++) {setup("ok\n",3);allocation_count=0;fail_allocation=failure;assert(!stratum_reader_next(&r,(void*)1));assert(r.data==NULL&&r.used==0);fail_allocation=0;}
+  puts("PASS: V1 fragmented/coalesced lines, short silence, hard deadline, slow trickle, NUL, error, 64 KiB boundary, allocation failures, clean reconnect");
+diff --git a/tools/host-tests/test_v1_handoff.py b/tools/host-tests/test_v1_handoff.py
+index 245e1cd..5be7ed4 100644
+--- a/tools/host-tests/test_v1_handoff.py
++++ b/tools/host-tests/test_v1_handoff.py
+@@ -63,12 +63,14 @@ static unsigned reads,logins,closes,destroys,flushes,timings,opened;
+ static int64_t now=1000000;
+ static esp_transport_handle_t mock=(void *)22;
+ 
+-static bool share_sender_enqueue_control(uint32_t session,int id,bool version){assert(session && id>=0);(void)version;return true;}
++static bool exercise_window,quitting;
++static unsigned pongs,qualifications,exits;
++static bool share_sender_enqueue_control(uint32_t session,int id,bool version){assert(session && id>=0);(void)version;if(exercise_window){pongs++; now+=4000000;}return true;}
+ static bool wifi_is_connected(void) {return true;}
+-static bool protocol_coordinator_v1_should_shutdown(void) {return false;}
+-static void protocol_coordinator_notify_success(void) {abort();}
++static bool protocol_coordinator_v1_should_shutdown(void) {return quitting;}
++static void protocol_coordinator_notify_success(void) {assert(exercise_window);qualifications++;}
+ static void protocol_coordinator_notify_failure(void) {abort();}
+-static void protocol_coordinator_v1_exited(void) {abort();}
++static void protocol_coordinator_v1_exited(void) {assert(exercise_window);exits++;}
+ static void vTaskDelay(unsigned t) {(void)t;abort();}
+ static void vTaskDelete(void *p) {(void)p;}
+ static void xTaskNotify(void *p,uint32_t val,int mode) {(void)p;(void)val;(void)mode;abort();}
+@@ -81,7 +83,7 @@ static void esp_transport_ssl_set_common_name(void *t,const char *name){assert(t
+ static esp_transport_handle_t stratum_socket_connect_pool(const char *url,uint16_t port,int ms,
+      esp_transport_handle_t(*create)(void*),void*ctx,int *family)
+ { assert(url&&port&&ms==5000); if(family)*family=AF_INET6; opened++;return create(ctx); }
+-int esp_transport_close(void*t){assert(t);closes++;return 0;}
++int esp_transport_close(void*t){assert(t);closes++;if(exercise_window)quitting=true;return 0;}
+ int esp_transport_destroy(void*t){assert(t);destroys++;return 0;}
+ int esp_transport_get_socket(void*t){assert(t);return -1;}
+ int64_t esp_timer_get_time(void){return now++;}
+@@ -119,6 +121,9 @@ cases = r'''
+ #define MASK "{\"id\":null,\"method\":\"mining.set_version_mask\",\"params\":[\"00004000\"]}\n"
+ #define EN "{\"id\":null,\"method\":\"mining.set_extranonce\",\"params\":[\"beef\",4]}\n"
+ 
++#define PING "{\"id\":9,\"method\":\"mining.ping\",\"params\":[]}\n"
++#define PINGS PING PING PING PING PING PING PING PING PING PING PING PING
++
+ int main(void)
+ {
+     GlobalState state={0};
+@@ -163,6 +168,16 @@ int main(void)
+     assert(live==mock&&opened==1&&logins==5&&reads==1);
+     v1_session_close(&state,&s);
+     assert(!live&&closes==4&&destroys==4);
++    state.ASIC_initalized=true;
++    exercise_window=true;
++    for(unsigned invalid=0; invalid<=1; invalid++) {
++        quitting=false;pongs=qualifications=exits=0;
++        wire=invalid ? CONFIG SUB YES JOB EN PINGS : CONFIG SUB YES JOB PINGS;
++        v1_run(&state,pool,NULL);
++        assert(!live&&qualifications==1&&exits==1);
++        assert(pongs==(invalid?8:12));
++    }
++    puts("PASS V1: 4s control messages preserve valid work; after extranonce invalidation they cannot extend the 30s replacement deadline");
+     puts("PASS V1 JSON stream: rejected and no-work probes, cancellation, same socket/TLS owner and buffered jobs, live mask and extranonce changes");
+ }
+ '''
+-- 
+2.56.1
+
