@@ -1,0 +1,11 @@
+x86_64 / 14.2.0; 24000 paired trials per case, 1000 warmups; monotonic raw clock
+-O0
+one 512-byte line: Audit4 p50=80 ns, p99=111 ns per batch
+one 512-byte line: Audit5 p50=80 ns, p99=110 ns per batch
+32 replies in one 1024-byte read: Audit4 p50=891 ns, p99=1212 ns per batch
+32 replies in one 1024-byte read: Audit5 p50=851 ns, p99=1092 ns per batch
+-O2
+one 512-byte line: Audit4 p50=70 ns, p99=90 ns per batch
+one 512-byte line: Audit5 p50=60 ns, p99=90 ns per batch
+32 replies in one 1024-byte read: Audit4 p50=781 ns, p99=1282 ns per batch
+32 replies in one 1024-byte read: Audit5 p50=671 ns, p99=1091 ns per batch
