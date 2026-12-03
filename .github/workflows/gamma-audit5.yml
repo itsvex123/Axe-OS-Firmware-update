@@ -2,7 +2,7 @@ name: Gamma 601 dual Audit 5
 on:
   push:
     branches: [vex/dual-audit5]
-    paths: ['audit5/source.lock']
+    paths: ['audit5/source.lock', '.github/workflows/gamma-audit5.yml']
 concurrency:
   group: gamma-601-dual-audit5
   cancel-in-progress: true
@@ -33,7 +33,7 @@ jobs:
     - name: Build embedded AxeOS
       working-directory: src/main/http_server/axe-os
       run: npm ci && npm run build
-    - name: ESP32-S3 production build, sanitizers, disassembly and QEMU
+    - name: Build ESP32-S3 firmware and verify image, partitions and hot-path disassembly
       run: |
         mkdir -p evidence
         docker run --rm -e GITHUB_ACTIONS=true -v "$PWD/src:/src" -v "$PWD/evidence:/evidence" -w /src espressif/idf:v6.0.2 bash -euc '
@@ -45,14 +45,28 @@ jobs:
           python -m esptool --chip esp32s3 image-info build/esp-miner.bin | tee /evidence/image-info.txt
           test "$(stat -c %s build/esp-miner.bin)" -le 4194304
           grep -F "$(cat version.txt)" /evidence/image-info.txt
+        '
+    - name: Run protocol and hardware-driver host regressions with ASan and UBSan
+      run: |
+        docker run --rm -e GITHUB_ACTIONS=true -v "$PWD/src:/src" -v "$PWD/evidence:/evidence" -w /src espressif/idf:v6.0.2 bash -euc '
+          set -o pipefail
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends libssl-dev
+          test -f /usr/include/openssl/sha.h
           test -f managed_components/espressif__cjson/cJSON/cJSON.c
           for opt in -O0 -O2; do HOST_TEST_OPT="$opt" timeout 300 bash tools/host-tests/run.sh > "/evidence/host$opt.txt" 2>&1 || { tail -80 "/evidence/host$opt.txt"; exit 1; }; done
+        '
+    - name: Build the ESP32-S3 Unity tests and run QEMU
+      run: |
+        docker run --rm -e GITHUB_ACTIONS=true -v "$PWD/src:/src" -v "$PWD/evidence:/evidence" -w /src espressif/idf:v6.0.2 bash -euc '
+          set -o pipefail
+          git config --global --add safe.directory /src
           (cd test-ci && idf.py -B /src/test-ci/build-audit -D SDKCONFIG=/src/test-ci/sdkconfig.audit build) > /evidence/test-build.log 2>&1 || { tail -100 /evidence/test-build.log; exit 1; }
           python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa
           apt-get update -qq && apt-get install -y -qq libslirp0
           qemu=$(find "${IDF_TOOLS_PATH:-/opt/esp}/tools/qemu-xtensa" -name qemu-system-xtensa -type f | head -1)
           test -n "$qemu"
-          python tools/audit-tests/run_emulator.py --qemu "$qemu" --build /src/test-ci/build-audit --evidence /evidence | tee /evidence/qemu-summary.txt
+          python tools/audit-tests/run_emulator.py --qemu "$qemu" --build /src/test-ci/build-audit --evidence /evidence | tee /evidence/qemu-summary.txt || { tail -24 /evidence/qemu-launch.log /evidence/qemu-uart.log; exit 1; }
           cp build/esp-miner.bin /evidence/esp-miner.bin
           cd /evidence && sha256sum esp-miner.bin > ESP-MINER-SHA256.txt
         '
