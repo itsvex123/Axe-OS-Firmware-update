@@ -45,7 +45,8 @@ jobs:
       run: npm ci && npm run build
     - name: Build ESP32-S3 firmware and verify image, partitions and hot-path disassembly
       run: |
-        mkdir -p evidence
+        mkdir -p evidence "$RUNNER_TEMP/public-idf"
+        docker --config "$RUNNER_TEMP/public-idf" pull espressif/idf:v6.0.2
         docker run --rm -e GITHUB_ACTIONS=true -v "$PWD/src:/src" -v "$PWD/evidence:/evidence" -w /src espressif/idf:v6.0.2 bash -euc '
           set -o pipefail
           git config --global --add safe.directory /src
