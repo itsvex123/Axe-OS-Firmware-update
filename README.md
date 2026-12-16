@@ -1,16 +1,5 @@
-# Gamma 601 · VEX dual Audit 5
+# Gamma 601 Audit 6 — SV2 recovery and diagnostics
 
-Experimental ESP-Miner v2.15.4 for the Bitaxe Gamma 601 (BM1370), with Stratum V1 and SV2 Standard/Extended support. The known-good [Audit 4 binary and checksum](https://github.com/itsvex123/Axe-OS-Firmware-update/tree/1d4c16bd16f68ea4314b091bd6257868e69896b4) remain available.
+Only install the root OTA when published with matching checksum and audit6/verification. Audit 5 remains pinned at 48786d27b75887744cb0c436bc221765a8a47212. Build using .github/workflows/gamma-audit6.yml (Audit 5 bundles plus three source overlays, checked against firmware/).
 
-[Changes and bench checklist](audit5/AUDIT.md) · [reviewable patch series](audit5/patches) · [source commit](audit5/source.lock) · [build and emulator runs](https://github.com/itsvex123/Axe-OS-Firmware-update/actions/workflows/gamma-audit5.yml).
-
-The build publishes the new app OTA as `esp-miner.bin` alongside `ESP-MINER-SHA256.txt`, full browsable source under `firmware/`, and evidence under `audit5/verification/` after its software gates pass. Use AxeOS's **firmware** upload; this is not a USB factory image. In the source-only checkpoint, there is deliberately no root binary. Use the previous release until the new image has been published.
-
-Restore this revision independently from the two bundles:
-
-```sh
-git clone --no-checkout VEX-Gamma601-Audit4.bundle src
-git -C src fetch ../audit5/source.bundle refs/heads/vex/dual-audit5
-git -C src checkout --detach FETCH_HEAD
-test "$(git -C src rev-parse HEAD)" = "$(cat audit5/source.lock)"
-```
+Remove Noise handshake byte dumps including temporary key material. Retry immediately on established SV2 receive failure at most once per minute per task; normal retry budget, transport cleanup and certificate checks remain. Log 64-ACK windows separately for single and batch responses using last sequence, after unlocking. Not network RTT. No new task or tuning changes. Hardware comparison pending.

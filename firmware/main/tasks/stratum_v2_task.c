@@ -1,4 +1,6 @@
 #include "sv2_clock.h"
+#include "fresh_work.h"
+#include <inttypes.h>
 #include "esp_log.h"
 #include "esp_transport.h"
 #include "esp_transport_tcp.h"
@@ -959,6 +961,8 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
     GLOBAL_STATE->version_mask = STRATUM_DEFAULT_VERSION_MASK;
     GLOBAL_STATE->new_stratum_version_rolling_msg = true;
     int retry_attempts = 0;
+    int64_t fast_retry_after = 0;
+    fresh_work_stats ack_stats[2] = {0};
     while (!protocol_coordinator_v2_should_shutdown() && retry_attempts < MAX_RETRY_ATTEMPTS) {
         esp_transport_handle_t transport;
         sv2_noise_ctx_t *noise_ctx;
@@ -1056,7 +1060,16 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                          work_gate.deadline_us && esp_timer_get_time() >= work_gate.deadline_us
                              ? "timed out waiting for first work" : "receive failed");
                 retry_attempts++;
-                stratum_v2_close_connection(GLOBAL_STATE);
+                // Skip only the sleep after an established session drops.
+                // Repeated failures and unqualified peers keep normal backoff.
+                const int64_t failed_at = esp_timer_get_time();
+                if (conn->has_queued_work && !work_gate.deadline_us &&
+                    retry_attempts == 1 && failed_at >= fast_retry_after && wifi_is_connected()) {
+                    fast_retry_after = failed_at + INT64_C(60000000);
+                    stratum_v2_reset_connection(GLOBAL_STATE);
+                } else {
+                    stratum_v2_close_connection(GLOBAL_STATE);
+                }
                 break;
             }
 
@@ -1075,6 +1088,7 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                         sv2_parse_submit_shares_success(recv_buf, hdr.msg_length, &channel_id, &seq, &count) != 0) break;
                     int64_t now = esp_timer_get_time();
                     bool accepted = false;
+                    int64_t acknowledged_stamp = 0;
                     float ms = -1;
                     stratum_v1_transport_guard_lock(&GLOBAL_STATE->v2_transport_guard);
                     if (channel_id == conn->channel_id && seq < conn->sequence_number &&
@@ -1083,6 +1097,7 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                         int slot = seq % SV2_SUBMIT_TIMING_SLOTS;
                         int64_t stamp = stratum_v2_submit_time_us[slot];
                         if (stamp > 0 && now >= stamp && stratum_v2_submit_ids[slot] == seq) {
+                            acknowledged_stamp = stamp;
                             ms = (float)(now - stamp) / 1000.0f;
                             stratum_v2_submit_time_us[slot] = 0;
                         }
@@ -1098,6 +1113,16 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                         if (ms >= 0) {
                             GLOBAL_STATE->SYSTEM_MODULE.response_share_batch = count > UINT16_MAX ? UINT16_MAX : (uint16_t)count;
                             GLOBAL_STATE->SYSTEM_MODULE.response_time = ms;
+                            // One observation per ACK, timed against its last sequence.
+                            fresh_work_stats *a = &ack_stats[count > 1];
+                            fresh_work_record(a, acknowledged_stamp, now);
+                            if (a->count == 64) {
+                                ESP_LOGI(TAG, "SV2 ACK %s n=64 p50<=%" PRIu64 "us p99<=%" PRIu64 "us max=%" PRIu64 "us",
+                                         count > 1 ? "batch" : "single",
+                                         fresh_work_percentile_upper_us(a, 50),
+                                         fresh_work_percentile_upper_us(a, 99), a->max_us);
+                                *a = (fresh_work_stats){0};
+                            }
                             ESP_LOGD(TAG, "Shares accepted: %lu (%.1f ms)", (unsigned long)count, ms);
                         }
                     }
