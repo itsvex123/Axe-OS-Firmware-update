@@ -13,6 +13,8 @@ body = source[start:source.index("// Decode coinbase from extended job")] + sour
 ]
 prefix = r'''
 #include <assert.h>
+#include <inttypes.h>
+#include "tasks/fresh_work.h"
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>

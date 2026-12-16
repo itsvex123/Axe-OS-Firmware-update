@@ -27,8 +27,8 @@ jobs:
         test "$(git -C src rev-parse HEAD)" = "$(cat audit5/source.lock)"
         git -C src merge-base --is-ancestor fd26427173401e9d0e84b2a02738e98616dd215a HEAD
         git -C src fsck --no-dangling
-        for f in components/stratum_v2/sv2_noise.c main/tasks/stratum_v2_task.c version.txt; do cp "firmware/$f" "src/$f"; done
-        git -C src add -f components/stratum_v2/sv2_noise.c main/tasks/stratum_v2_task.c version.txt
+        for f in components/stratum_v2/sv2_noise.c main/tasks/stratum_v2_task.c tools/host-tests/test_failback.py version.txt; do cp "firmware/$f" "src/$f"; done
+        git -C src add -f components/stratum_v2/sv2_noise.c main/tasks/stratum_v2_task.c tools/host-tests/test_failback.py version.txt
         test "$(git -C src write-tree)" = "$(git rev-parse HEAD:firmware)"
         if grep -E 'LOG_BUFFER|temp_k for decrypt|ECDH shared' src/components/stratum_v2/sv2_noise.c; then exit 1; fi
     - name: Exercise SV2 cooldown and ACK window boundaries
