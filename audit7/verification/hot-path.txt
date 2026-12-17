@@ -1,0 +1,12 @@
+PASS: production job check uses an inline aligned load and memory barriers; no calls or software atomic helpers
+   0:	004136        	entry	a1, 32
+   3:	028d      	mov.n	a8, a2
+   5:	020c      	movi.n	a2, 0
+   7:	f38c      	beqz.n	a3, 1a <stratum_v1_transport_guard_job_matches+0x1a>
+   9:	0020c0        	memw
+   c:	b828      	l32i.n	a2, a8, 44
+   e:	0020c0        	memw
+  11:	c02230        	sub	a2, a2, a3
+  14:	40f220        	nsau	a2, a2
+  17:	412520        	srli	a2, a2, 5
+  1a:	f01d      	retw.n
