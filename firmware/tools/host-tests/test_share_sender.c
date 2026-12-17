@@ -21,7 +21,7 @@ static GlobalState state;
 static bm_job job;
 static task_result result;
 static uint32_t active_generation=12;
-static unsigned controls;
+static unsigned controls, v2_acquired, v2_released, v2_sent;
 bool stratum_v1_transport_guard_seal_idle(stratum_v1_transport_guard_t*g){assert(g==&state.v1_transport_guard);return true;}
 void *stratum_v1_transport_guard_acquire_session(stratum_v1_transport_guard_t*g,uint32_t s){(void)g;return s==12?(void*)1:NULL;}
 void stratum_v1_transport_guard_interrupt(stratum_v1_transport_guard_t*g){(void)g;abort();}
@@ -47,7 +47,7 @@ void xTaskNotifyGive(TaskHandle_t handle) {assert(handle);notified++;}
 uint32_t ulTaskNotifyTake(BaseType_t clear,TickType_t wait) {
  assert(clear);
  if(wait!=portMAX_DELAY){
-  assert(wait==20 && relaxed==1);
+  assert(wait==1 && relaxed==1);
   result.nonce=101; assert(share_sender_enqueue(&job,&result,true));
   relaxed++;
   return 1;
@@ -61,9 +61,10 @@ void stratum_v1_transport_guard_unlock(stratum_v1_transport_guard_t *g) {(void)g
 bool stratum_v1_transport_guard_matches_locked(stratum_v1_transport_guard_t *g,uint32_t generation) {(void)g;return generation==active_generation;}
 void *stratum_v1_transport_guard_get_locked(stratum_v1_transport_guard_t *g) {(void)g;return (void *)0x1;}
 esp_transport_handle_t stratum_v1_transport_guard_acquire(stratum_v1_transport_guard_t *g,uint32_t generation) {
- (void)g;return generation==active_generation?(void *)0x1:NULL;
+ if(g==&state.v2_transport_guard && generation==active_generation) ++v2_acquired;
+ return generation==active_generation?(void *)0x1:NULL;
 }
-void stratum_v1_transport_guard_release(stratum_v1_transport_guard_t *g) {(void)g;}
+void stratum_v1_transport_guard_release(stratum_v1_transport_guard_t *g) {if(g==&state.v2_transport_guard) ++v2_released;}
 int64_t esp_timer_get_time(void) {return 10000000;}
 int hex2bin(const char *hex,uint8_t *out,size_t len) {(void)hex;(void)out;return (int)len;}
 int esp_transport_poll_write(void*t,int timeout) {
@@ -99,8 +100,13 @@ int STRATUM_V1_submit_prepared(void *transport,int uid,bool opportunistic,
  *sent=10000001;
  return 1;
 }
-int stratum_v2_submit_job_share(GlobalState *state,uint32_t generation,bool extended,uint32_t id,uint32_t nonce,uint32_t ntime,uint32_t version,const uint8_t *en2,uint8_t length) {
- (void)state;(void)generation;(void)extended;(void)id;(void)nonce;(void)ntime;(void)version;(void)en2;(void)length;abort();
+int stratum_v2_submit_leased(GlobalState *state,esp_transport_handle_t transport,uint32_t generation,bool extended,uint32_t id,uint32_t nonce,uint32_t ntime,uint32_t version,const uint8_t *en2,uint8_t length) {
+ assert(transport==(void*)1 && generation==active_generation && id==42);
+ assert(v2_acquired==v2_released+1 && nonce==300+v2_sent);
+ (void)extended;(void)ntime;(void)version;(void)en2;(void)length;
+ ++v2_sent;
+ stratum_v1_transport_guard_release(&state->v2_transport_guard);
+ return 0;
 }
 int main(void) {
  state.send_uid=16;
@@ -166,6 +172,11 @@ int main(void) {
  assert(!share_sender_try_handoff(&state,false));
  if(!setjmp(done))run_sender(sender_arg);
  assert(sends==45&&order[28]==2&&order[29]==200);
+ job.work_kind=WORK_V2_EXTENDED;job.jobid="42";job.v2_connection_generation=active_generation;
+ result.nonce=301;assert(share_sender_enqueue(&job,&result,false));
+ result.nonce=300;assert(share_sender_enqueue(&job,&result,true));
+ if(!setjmp(done))run_sender(sender_arg);
+ assert(v2_sent==2 && v2_acquired==2 && v2_released==2);
  puts("PASS sender: priority under backpressure and before frame start, bounded queue, live BIP310 framing, no producer socket writes");
  return 0;
 }
