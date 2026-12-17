@@ -130,8 +130,19 @@ TEST_CASE("Latency histogram separates median from a slow tail", "[vex-cumulativ
     fresh_work_stats stats = {0};
     for (int i = 0; i < 98; ++i) fresh_work_record(&stats, 1, 101);
     for (int i = 0; i < 2; ++i) fresh_work_record(&stats, 1, 3001);
-    TEST_ASSERT_TRUE(fresh_work_percentile_upper_us(&stats, 50) == 128);
+    TEST_ASSERT_TRUE(fresh_work_percentile_upper_us(&stats, 50) == 125);
     TEST_ASSERT_TRUE(fresh_work_percentile_upper_us(&stats, 99) == 3000);
+}
+
+TEST_CASE("Local latency bins separate nearby milliseconds and bound overflow", "[fresh-work]")
+{
+    fresh_work_stats stats = {0};
+    for (int i = 0; i < 126; ++i) fresh_work_record(&stats, 1, 2002);
+    fresh_work_record(&stats, 1, 2876);
+    fresh_work_record(&stats, 1, 11046);
+    TEST_ASSERT_TRUE(fresh_work_percentile_upper_us(&stats, 50) == 2125);
+    TEST_ASSERT_TRUE(fresh_work_percentile_upper_us(&stats, 99) == 2875);
+    TEST_ASSERT_TRUE(fresh_work_percentile_upper_us(&stats, 100) == 11045);
 }
 
 #include "mining_target.h"

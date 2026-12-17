@@ -71,7 +71,8 @@ jobs:
           apt-get update -qq && apt-get install -y -qq libslirp0
           qemu=$(find "${IDF_TOOLS_PATH:-/opt/esp}/tools/qemu-xtensa" -name qemu-system-xtensa -type f | head -1)
           test -n "$qemu"
-          python tools/audit-tests/run_emulator.py --qemu "$qemu" --build /src/test-ci/build-audit --evidence /evidence | tee /evidence/qemu-summary.txt || { tail -24 /evidence/qemu-launch.log /evidence/qemu-uart.log; exit 1; }
+          python tools/audit-tests/run_emulator.py --qemu "$qemu" --build /src/test-ci/build-audit --evidence /evidence | tee /evidence/qemu-summary.txt || { grep -E "FAIL|Failures" /evidence/qemu-uart.log || tail -n 24 /evidence/qemu-uart.log; exit 1; }
+          grep -F "PASS 100 Tests 0 Failures 0 Ignored" /evidence/qemu-summary.txt
           cp build/esp-miner.bin /evidence/esp-miner.bin
           cd /evidence && sha256sum esp-miner.bin > ESP-MINER-SHA256.txt
         '
