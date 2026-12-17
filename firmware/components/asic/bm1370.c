@@ -363,14 +363,10 @@ bool BM1370_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
     memcpy(job.prev_block_hash, next_bm_job->prev_block_hash, 32);
     memcpy(&job.version, &next_bm_job->version, 4);
 
-    // Hold valid_jobs_lock across the free + reassignment so the result task
-    // (which snapshots active_jobs[job_id] under the same lock) can never observe
-    // or copy a slot we are freeing/replacing here. valid_jobs is set inside the
-    // same critical section so validity and the pointer stay consistent.
+    // Readers snapshot under this lock. Detach the old slot atomically,
+    // then reclaim it outside the lock and after handing work to UART.
     pthread_mutex_lock(&GLOBAL_STATE->valid_jobs_lock);
-    if (GLOBAL_STATE->ASIC_TASK_MODULE.active_jobs[job.job_id] != NULL) {
-        free_bm_job(GLOBAL_STATE->ASIC_TASK_MODULE.active_jobs[job.job_id]);
-    }
+    bm_job *retired = GLOBAL_STATE->ASIC_TASK_MODULE.active_jobs[job.job_id];
     GLOBAL_STATE->ASIC_TASK_MODULE.active_jobs[job.job_id] = next_bm_job;
     GLOBAL_STATE->valid_jobs[job.job_id] = 1;
     pthread_mutex_unlock(&GLOBAL_STATE->valid_jobs_lock);
@@ -380,12 +376,17 @@ bool BM1370_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
     ESP_LOGI(TAG, "⁠​‌‌​​​‌​​‌‌​‌​​‌​‌‌‌​‌​​​‌‌​​​​‌​‌‌‌‌​​​​‌‌​​‌​‌⁠Send Job: %02X", job.job_id);
     #endif
 
-    if (_send_BM1370(TYPE_JOB | GROUP_SINGLE | CMD_WRITE, (uint8_t *)&job, sizeof(job), BM1370_DEBUG_WORK)) return true;
+    bool sent = _send_BM1370(TYPE_JOB | GROUP_SINGLE | CMD_WRITE, (uint8_t *)&job, sizeof(job), BM1370_DEBUG_WORK);
+    if (sent) {
+        if (retired) free_bm_job(retired);
+        return true;
+    }
     // The slot owns this allocation and will free it on reuse. Ignore results
     // for an incomplete packet and let the dispatcher retry unconsumed work.
     pthread_mutex_lock(&GLOBAL_STATE->valid_jobs_lock);
     GLOBAL_STATE->valid_jobs[job.job_id] = 0;
     pthread_mutex_unlock(&GLOBAL_STATE->valid_jobs_lock);
+    if (retired) free_bm_job(retired);
     return false;
 }
 

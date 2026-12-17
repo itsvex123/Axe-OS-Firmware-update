@@ -133,6 +133,7 @@ static stratum_v1_transport_guard_t *share_guard(GlobalState *state, const pendi
 
 // Only the sender mutates these totals. Count final outcomes, never retries.
 static uint32_t discarded_total, failed_total, timeout_total;
+static _Atomic uint32_t admission_failures, candidate_failures;
 static void note_result(int result)
 {
     if (result == STRATUM_WRITE_DISCARDED) ++discarded_total;
@@ -144,9 +145,11 @@ static void share_latency_record(int64_t received, int64_t sent)
 
     fresh_work_record(&stats, received, sent);
     if (stats.count < 128) return;
-    ESP_LOGI(TAG, "Nonce to socket: n=%" PRIu32 " p50<=%" PRIu64 "us p99<=%" PRIu64 "us max=%" PRIu64 "us lifetime_discard=%" PRIu32 " failed=%" PRIu32 " timeout=%" PRIu32,
+    ESP_LOGI(TAG, "Nonce to socket: n=%" PRIu32 " p50<=%" PRIu64 "us p99<=%" PRIu64 "us max=%" PRIu64 "us lifetime_discard=%" PRIu32 " failed=%" PRIu32 " timeout=%" PRIu32 " admission_fail=%" PRIu32 " candidate_fail=%" PRIu32,
              stats.count, fresh_work_percentile_upper_us(&stats, 50),
-             fresh_work_percentile_upper_us(&stats, 99), stats.max_us, discarded_total, failed_total, timeout_total);
+             fresh_work_percentile_upper_us(&stats, 99), stats.max_us, discarded_total, failed_total, timeout_total,
+             atomic_load_explicit(&admission_failures, memory_order_relaxed),
+             atomic_load_explicit(&candidate_failures, memory_order_relaxed));
     stats = (fresh_work_stats){0};
 
 }
@@ -180,9 +183,12 @@ static int send_pending(GlobalState *state, const pending_share *share, bool can
         ret = STRATUM_V1_submit_prepared(transport, uid, !candidate, prepare_v1, &tx, &sent);
         stratum_v1_transport_guard_release(guard);
     } else {
-        stratum_v1_transport_guard_release(guard);
-        if (!candidate && share_sender_candidate_busy()) return STRATUM_WRITE_DEFERRED;
-        ret = stratum_v2_submit_job_share(state, share->generation, share->kind == WORK_V2_EXTENDED,
+        if (!candidate && share_sender_candidate_busy()) {
+            stratum_v1_transport_guard_release(guard);
+            return STRATUM_WRITE_DEFERRED;
+        }
+        // The SV2 submitter consumes this lease and rechecks the generation.
+        ret = stratum_v2_submit_leased(state, transport, share->generation, share->kind == WORK_V2_EXTENDED,
             share->job_id, share->nonce, share->ntime, share->version, share->payload.en2, share->en2_len);
         if (ret == 0) sent = esp_timer_get_time();
     }
@@ -214,6 +220,7 @@ static void sender_task(void *arg)
                 if (ret == STRATUM_WRITE_DEFERRED) vTaskDelay(1);
             } while (ret == STRATUM_WRITE_DEFERRED);
             note_result(ret);
+            if (ret < 0) atomic_fetch_add_explicit(&candidate_failures, 1, memory_order_relaxed);
             atomic_store_explicit(&candidate_in_flight, 0, memory_order_release);
             continue;
         }
@@ -255,9 +262,9 @@ static void sender_task(void *arg)
                 holding = false;
                 continue;
             }
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20) ? pdMS_TO_TICKS(20) : 1);
+            ulTaskNotifyTake(pdTRUE, 1);
         } else if (holding_control) {
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20) ? pdMS_TO_TICKS(20) : 1);
+            ulTaskNotifyTake(pdTRUE, 1);
         } else if (!uxQueueMessagesWaiting(control_queue)) {
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         }
@@ -288,7 +295,7 @@ bool share_sender_start(GlobalState *state)
     }
     return true;
 }
-bool share_sender_enqueue(const bm_job *job, const task_result *result, bool block_candidate)
+static bool admit_share(const bm_job *job, const task_result *result, bool block_candidate)
 {
     if (!queue || !candidate_queue || !sender_handle || !job || !result || !job->jobid || !job->extranonce2) return false;
     pending_share share = {.kind = job->work_kind, .timestamp_us = result->timestamp_us,
@@ -317,4 +324,12 @@ bool share_sender_enqueue(const bm_job *job, const task_result *result, bool blo
     bool queued = xQueueSend(queue, &share, 0) == pdTRUE;
     if (queued) xTaskNotifyGive(sender_handle);
     return queued;
+}
+
+bool share_sender_enqueue(const bm_job *job, const task_result *result, bool block_candidate)
+{
+    if (admit_share(job, result, block_candidate)) return true;
+    atomic_fetch_add_explicit(&admission_failures, 1, memory_order_relaxed);
+    if (block_candidate) atomic_fetch_add_explicit(&candidate_failures, 1, memory_order_relaxed);
+    return false;
 }

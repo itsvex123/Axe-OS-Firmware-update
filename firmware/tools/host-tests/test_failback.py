@@ -218,7 +218,14 @@ static GlobalState *active_fixture;
 static void seed_submits(void)
 {
     GlobalState*g=active_fixture;assert(g->sv2_conn);
-    for(unsigned i=0;i<11;i++)assert(stratum_v2_submit_job_share(g,g->v2_transport_guard.generation,
+    // Job transition after polling but before reserving a sequence.
+    uint32_t stale=g->v2_transport_guard.generation;
+    esp_transport_handle_t lease=stratum_v1_transport_guard_acquire(&g->v2_transport_guard,stale);
+    assert(lease);
+    ++g->v2_transport_guard.generation;
+    assert(stratum_v2_submit_leased(g,lease,stale,false,42,123,1700000000,0x20000000,NULL,0)<0);
+    assert(g->sv2_conn->sequence_number==0);
+    for(unsigned i=0;i<11;i++)assert(stratum_v2_submit_leased(g,stratum_v1_transport_guard_acquire(&g->v2_transport_guard,g->v2_transport_guard.generation),g->v2_transport_guard.generation,
         false,42,i,1700000000,0x20000000,NULL,0)==0);
 }
 static void ack(unsigned seq,unsigned count,unsigned flags)
@@ -240,6 +247,14 @@ int main(void)
     assert(!completed_at(0) && completed_at(1024)==120);
     stratum_v2_error_seen[0]=true;
     assert(!completed_at(1024));
+    for (unsigned i=0;i<4;i++) {
+        stratum_v2_submit_ids[i]=i;
+        stratum_v2_submit_time_us[i]=100+i;
+        tx_elapsed[i]=11;
+        stratum_v2_error_seen[i]=i==0 || i==2;
+    }
+    assert(oldest_success(0,3,2)==111 && !oldest_success(0,3,3));
+    assert(!oldest_success(1,1025,2));
     for (unsigned ext=0;ext<2;ext++){
         GlobalState g={0};init(&g,ext);setup(ext,1,4);
         for(unsigned id=42;id<42+8*8;id+=8)future(ext,id,11);

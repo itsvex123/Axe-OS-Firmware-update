@@ -233,14 +233,13 @@ static void stratum_v2_track_submit(GlobalState *GLOBAL_STATE, uint32_t sequence
     stratum_v2_update_pending_shares(GLOBAL_STATE);
 }
 
-int stratum_v2_submit_job_share(GlobalState *state, uint32_t generation, bool extended,
+int stratum_v2_submit_leased(GlobalState *state, esp_transport_handle_t transport, uint32_t generation, bool extended,
                                 uint32_t job_id, uint32_t nonce, uint32_t ntime, uint32_t version,
                                 const uint8_t *extranonce, uint8_t extranonce_len)
 {
     // The lease pins the transport and Noise context until the send finishes.
     // In particular, never hold the connection mutex across a socket write:
     // the RX task needs it to account for pool replies and install new jobs.
-    esp_transport_handle_t transport = stratum_v1_transport_guard_acquire(&state->v2_transport_guard, generation);
     if (!transport) return -1;
     unsigned slot = 0;
     int64_t started = 0, write_start = 0;
@@ -268,6 +267,7 @@ int stratum_v2_submit_job_share(GlobalState *state, uint32_t generation, bool ex
         }
     }
     stratum_v1_transport_guard_unlock(&state->v2_transport_guard);
+    const int64_t encrypt_start = esp_timer_get_time();
     int ret = len >= 0 ? sv2_noise_send_timed(noise_ctx, transport, buf, len, &write_start) : -1;
     int64_t done = esp_timer_get_time();
     if (!ret && done >= started && done - started < UINT32_MAX)
@@ -275,15 +275,16 @@ int stratum_v2_submit_job_share(GlobalState *state, uint32_t generation, bool ex
     if (len >= 0 && ret < 0) stratum_v1_transport_guard_interrupt(&state->v2_transport_guard);
     stratum_v1_transport_guard_release(&state->v2_transport_guard);
     // Single sender owns these counters. Never log while leasing a socket.
-    if (!ret && write_start >= started && done >= write_start) {
+    if (!ret && encrypt_start >= started && write_start >= encrypt_start && done >= write_start) {
         static uint32_t n;
-        static uint64_t pre_max, write_max;
-        uint64_t pre = write_start - started, write_us = done - write_start;
+        static uint64_t pre_max, crypto_max, write_max;
+        uint64_t pre = encrypt_start - started, crypto = write_start - encrypt_start, write_us = done - write_start;
+        if (crypto > crypto_max) crypto_max = crypto;
         if (pre > pre_max) pre_max = pre;
         if (write_us > write_max) write_max = write_us;
         if (++n == 128) {
-            ESP_LOGI(TAG, "SV2 TX n=128 prep+encrypt_max=%" PRIu64 "us write_max=%" PRIu64 "us", pre_max, write_max);
-            n = 0; pre_max = write_max = 0;
+            ESP_LOGI(TAG, "SV2 TX n=128 precrypto_max=%" PRIu64 "us encrypt_max=%" PRIu64 "us write_max=%" PRIu64 "us", pre_max, crypto_max, write_max);
+            n = 0; pre_max = crypto_max = write_max = 0;
         }
     }
     return ret;
@@ -993,6 +994,27 @@ static int64_t completed_at(uint32_t seq)
     return stratum_v2_submit_time_us[i] + (delta - 1);
 }
 
+// Under the guard: infer an oldest successful submission only if the
+// entire span is known. Bound scans for batches containing error replies.
+static int64_t oldest_success(uint32_t first, uint32_t last, uint32_t count)
+{
+    if (count < 2 || first > last || last - first >= SV2_SUBMIT_TIMING_SLOTS) return 0;
+    if (last - first + 1 == count) return completed_at(first);
+    if (last - first >= 64) return 0;
+    uint32_t successes = 0;
+    int64_t oldest = 0;
+    for (uint32_t seq = first; ; ++seq) {
+        unsigned i = seq % SV2_SUBMIT_TIMING_SLOTS;
+        if (stratum_v2_submit_ids[i] != seq) return 0;
+        if (!stratum_v2_error_seen[i]) {
+            if (!successes) oldest = completed_at(seq);
+            ++successes;
+        }
+        if (seq == last) break;
+    }
+    return successes == count ? oldest : 0;
+}
+
 static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *prepared)
 {
     const bool use_fallback = GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback;
@@ -1152,11 +1174,8 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                         int64_t stamp = stratum_v2_submit_time_us[slot];
                         if (stamp > 0 && now >= stamp && stratum_v2_submit_ids[slot] == seq) {
                             finished = completed_at(seq);
-                            // Only label the oldest when every intervening sequence
-                            // is accounted for by this contiguous success batch.
-                            uint32_t first = conn->success_ack_seen ? conn->last_success_ack + 1 : 0;
-                            if (count > 1 && count <= SV2_SUBMIT_TIMING_SLOTS && seq - first + 1 == count)
-                                oldest = completed_at(first);
+                            if (count > 1)
+                                oldest = oldest_success(conn->success_ack_seen ? conn->last_success_ack + 1 : 0, seq, count);
                             ms = (float)(now - stamp) / 1000.0f;
                             stratum_v2_submit_time_us[slot] = 0;
                         }

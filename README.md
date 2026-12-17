@@ -1,7 +1,11 @@
-# Gamma 601 Audit 7 · v2.15.4-vex-mod-dual-audit7
+# Gamma 601 Audit 8 · v2.15.4-vex-mod-dual-audit8
 
-Use the root esp-miner.bin only after Actions publishes its checksum and audit7/verification. Audit 6 rollback: [original OTA](https://github.com/itsvex123/Axe-OS-Firmware-update/raw/f361de9e1a6f539ae2f832783fca51e79fb1680b/esp-miner.bin).
+[Audit 7 rollback](https://github.com/itsvex123/Axe-OS-Firmware-update/raw/9de5be56ebfe269f8aa92e7e57055e83218dc0f4/esp-miner.bin). Use the root OTA only with matching SHA-256 and audit8/verification after the Actions workflow passes.
 
-Build from firmware/ using .github/workflows/gamma-audit7.yml. Audit 5 bundles are the base, not the current source. No settings reset required.
+* A01–03: retain exact 128-ACK ranks. Split pre-crypto, encryption and local socket maxima. Track batch oldest when the successful range can be identified (including known errors over short spans). Last-sequence and oldest timings start at local write completion, not pool receipt. Missing or ambiguous replies are not fabricated. Dashboard timer unchanged.
+* A04–05: exercise tip change between lease acquisition and sequence reservation. Count failed queue admission and candidate failures in addition to sender outcomes; candidate failures overlap other counters. Firmware cannot confirm delivery during outages.
+* B01/C07: classify ECONNRESET at HTTP receive; retain first and every 16th with HTTP vs WS counters. External resets still possible. B02: station configuration already precedes startup; no unproven change to roaming or the SDK.
+* B03–04: one transport lease per SV2 send, one-tick notification retries under backpressure, one lock to take newest work, retire prior BM1370 allocation outside the slot lock after UART submission. B05: preserve legacy import. B06: sample existing statistics every 120 s when enabled; usable refers only to active paired hash/error measurements. Board power is not wall power.
+* C01–06: retain Audit 7 units, reduced coinbase logging, regulator checks, alert diagnostics and window sizes.
 
-SV2 post-write ACK windows are 128 single or batch-last replies, with exact nearest-rank p50/p99, max, and oldest maximum only for contiguous identifiable batches. Post-write starts at local socket return, not arrival at pool. Dashboard retains end-to-end response time. Local work/nonce windows are 128 events with 125 us upper bounds through 7875 us and max above. Use identical pool, clock, voltage, ambient, fan and dashboard load to compare branches. No 40 ms promise or measured energy improvement. Legacy scoreboard import accepts empty extranonce on fallback; it never overwrites an existing valid snapshot.
+Test using same ambient, MHz/mV, cooling, pool and dashboard load. Compare accepted difficulty per wall joule, local timing and replies separately. No guaranteed pool delay, block odds or thermal improvement. Source is firmware/ over the locked Audit 5 bundles; build via .github/workflows/gamma-audit8.yml.

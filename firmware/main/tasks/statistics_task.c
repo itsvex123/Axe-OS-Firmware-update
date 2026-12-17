@@ -155,6 +155,7 @@ void statistics_task(void * pvParameters)
     SystemModule * sys_module = &GLOBAL_STATE->SYSTEM_MODULE;
     PowerManagementModule * power_management = &GLOBAL_STATE->POWER_MANAGEMENT_MODULE;
     struct StatisticsData statsData = {};
+    uint64_t last_health_ms = 0;
 
     TickType_t taskWakeTime = xTaskGetTickCount();
 
@@ -189,6 +190,26 @@ void statistics_task(void * pvParameters)
                 statsData.responseTime = sys_module->response_time;
 
                 addStatisticData(&statsData, configStatsFrequency);
+                // Reuse existing samples only. BM1370 monitor emits NaN for unpaired
+                // counters. Never turn a missing sample into a zero-error claim.
+                if (currentTime - last_health_ms >= 120000 &&
+                    GLOBAL_STATE->DEVICE_CONFIG.family.asic_count == 1 &&
+                    GLOBAL_STATE->DEVICE_CONFIG.family.asic.id == BM1370) {
+                    last_health_ms = currentTime;
+                    const bool active = GLOBAL_STATE->ASIC_initalized &&
+                        !GLOBAL_STATE->SELF_TEST_MODULE.is_active && !sys_module->mining_paused &&
+                        !sys_module->hardware_fault && !sys_module->overheat_mode &&
+                        !sys_module->pools_unavailable;
+                    const bool usable = active && isfinite(statsData.hashrate) && statsData.hashrate > 0 &&
+                        isfinite(statsData.errorPercentage) && statsData.errorPercentage >= 0 &&
+                        statsData.errorPercentage <= 100;
+                    ESP_LOGI(TAG, "BM1370 sample active=%d usable=%d GH/s=%.2f HW_pct=%.3f "
+                             "board_W=%.2f ASIC_C=%.1f VR_C=%.1f PLL_MHz=%.2f mV=%d fan_rpm=%u",
+                             active, usable, statsData.hashrate, statsData.errorPercentage,
+                             statsData.power, statsData.chipTemperature, statsData.vrTemperature,
+                             power_management->actual_frequency, (int)statsData.coreVoltageActual,
+                             (unsigned)statsData.fanRPM);
+                }
             }
         } else {
             removeStatisticsBuffer();

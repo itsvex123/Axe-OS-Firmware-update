@@ -1,3 +1,5 @@
+#include <errno.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <fcntl.h>
 #include <string.h>
@@ -1843,6 +1845,50 @@ esp_err_t http_404_error_handler(httpd_req_t * req, httpd_err_code_t err)
     return ESP_OK;
 }
 
+// HTTP only: mirror ESP-IDF v6.0.2 httpd_default_recv/httpd_sock_err.
+// Count peer resets at their origin, without parsing every mining log line.
+// Called by this plain HTTP server's single session-processing task.
+static int axe_http_recv(httpd_handle_t hd, int fd, char *buf, size_t len, int flags)
+{
+    if (!buf) return HTTPD_SOCK_ERR_INVALID;
+    int ret = recv(fd, buf, len, flags);
+    if (ret >= 0) return ret;
+
+    const int error = errno;
+    if (error == ECONNRESET) {
+        static uint32_t http_count, ws_count, unknown_count;
+        switch (httpd_ws_get_fd_info(hd, fd)) {
+        case HTTPD_WS_CLIENT_WEBSOCKET: ++ws_count; break;
+        case HTTPD_WS_CLIENT_HTTP: ++http_count; break;
+        default: ++unknown_count; break;
+        }
+        uint32_t total = http_count + ws_count + unknown_count;
+        if (total == 1 || total % 16 == 0)
+            ESP_LOGW(TAG, "Peer receive resets (%d): HTTP=%" PRIu32 " WS=%" PRIu32 " unknown=%" PRIu32,
+                     error, http_count, ws_count, unknown_count);
+    } else {
+        ESP_LOGW(TAG, "HTTP receive fd=%d errno=%d", fd, error);
+    }
+    errno = error;
+    switch (error) {
+    case EAGAIN:
+    case EINTR:
+        return HTTPD_SOCK_ERR_TIMEOUT;
+    case EINVAL:
+    case EBADF:
+    case EFAULT:
+    case ENOTSOCK:
+        return HTTPD_SOCK_ERR_INVALID;
+    default:
+        return HTTPD_SOCK_ERR_FAIL;
+    }
+}
+
+static esp_err_t axe_http_open(httpd_handle_t hd, int fd)
+{
+    return httpd_sess_set_recv_override(hd, fd, axe_http_recv);
+}
+
 esp_err_t start_rest_server(GlobalState * global_state)
 {
     GLOBAL_STATE = global_state;
@@ -1860,6 +1906,7 @@ esp_err_t start_rest_server(GlobalState * global_state)
     config.stack_size = 8192;
     config.max_open_sockets = 20;
     config.max_uri_handlers = 25;
+    config.open_fn = axe_http_open;
     config.close_fn = websocket_close_fn;
     config.lru_purge_enable = true;
     config.keep_alive_enable = true;

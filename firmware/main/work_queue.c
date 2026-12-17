@@ -82,7 +82,7 @@ void *queue_dequeue(work_queue *queue)
     return next_work;
 }
 
-void *queue_dequeue_timeout(work_queue *queue, int timeout_ms)
+static void *take_timed(work_queue *queue, int timeout_ms, unsigned *skipped, void **discard)
 {
     pthread_mutex_lock(&queue->lock);
 
@@ -121,6 +121,13 @@ void *queue_dequeue_timeout(work_queue *queue, int timeout_ms)
         }
     }
 
+    // Choose the newest queued job in the same lock acquisition as the wait.
+    // Destructors run after unlocking, so a producer can publish immediately.
+    while (skipped && queue->count > 1) {
+        discard[(*skipped)++] = queue->buffer[queue->head];
+        queue->head = (queue->head + 1) % QUEUE_SIZE;
+        queue->count--;
+    }
     void *next_work = queue->buffer[queue->head];
     queue->head = (queue->head + 1) % QUEUE_SIZE;
     queue->count--;
@@ -129,6 +136,11 @@ void *queue_dequeue_timeout(work_queue *queue, int timeout_ms)
     pthread_mutex_unlock(&queue->lock);
 
     return next_work;
+}
+
+void *queue_dequeue_timeout(work_queue *queue, int timeout_ms)
+{
+    return take_timed(queue, timeout_ms, NULL, NULL);
 }
 
 void queue_clear(work_queue *queue)
@@ -151,18 +163,8 @@ void queue_clear(work_queue *queue)
 void *queue_dequeue_newest_timeout(work_queue *queue, int timeout_ms, unsigned *skipped)
 {
     *skipped = 0;
-    void *latest = queue_dequeue_timeout(queue, timeout_ms);
-    if (!latest) return NULL;
     void *discard[QUEUE_SIZE];
-    pthread_mutex_lock(&queue->lock);
-    while (queue->count) {
-        discard[(*skipped)++] = latest;
-        latest = queue->buffer[queue->head];
-        queue->head = (queue->head + 1) % QUEUE_SIZE;
-        queue->count--;
-    }
-    pthread_cond_signal(&queue->not_full);
-    pthread_mutex_unlock(&queue->lock);
+    void *latest = take_timed(queue, timeout_ms, skipped, discard);
     for (unsigned i = 0; i < *skipped; i++) {
         if (queue->free_fn) queue->free_fn(discard[i]); else free(discard[i]);
     }
