@@ -66,7 +66,7 @@ void create_jobs_task(void *pvParameters)
     bool have_mask = false; uint32_t applied_mask = 0;
     int timeout_ms = 0;
     fresh_work_stats timing = {0};
-    int64_t last_report_us = 0;
+
     while (1) {
         unsigned skipped = 0;
         work_item *incoming = queue_dequeue_newest_timeout(&GLOBAL_STATE->stratum_queue, timeout_ms, &skipped);
@@ -132,11 +132,11 @@ void create_jobs_task(void *pvParameters)
         if (sent && diagnostic_pending) {
             int64_t now = esp_timer_get_time();
             fresh_work_record(&timing, current->received_us, now);
-            if (now - last_report_us >= 60000000) {
+            if (timing.count >= 128) {
                 ESP_LOGI(TAG, "Fresh work handoff: n=%" PRIu32 " p50<=%" PRIu64 "us p99<=%" PRIu64 "us max=%" PRIu64 "us coalesced=%" PRIu64,
                     timing.count, fresh_work_percentile_upper_us(&timing, 50),
                     fresh_work_percentile_upper_us(&timing, 99), timing.max_us, timing.coalesced);
-                timing = (fresh_work_stats){0}; last_report_us = now;
+                timing = (fresh_work_stats){0};
             }
             if (current->kind == WORK_V1) stratum_v1_decode_notification(GLOBAL_STATE, current->data);
             else if (current->kind == WORK_V2_EXTENDED) stratum_v2_decode_coinbase(GLOBAL_STATE, current->data);

@@ -55,6 +55,8 @@ uint32_t esp_rom_crc32_le(uint32_t hash,const uint8_t*bytes,uint32_t n)
 char *nvs_config_get_string_indexed(int key,int i)
 {
     assert(key==1);
+    if (legacy && i==2) return strdup("1188.0;695;;1795026156;2788004408;9273344");
+    if (legacy && i==3) return strdup("999.0;bad;;1;2;3junk");
     return legacy && i==0 ? strdup("1234.0;legacy;aabb;1;2;3") : NULL;
 }
 bool nvs_config_read_idle_blob(const char *key,void*data,size_t n)
@@ -87,7 +89,8 @@ int main(void)
     GlobalState g={.ASIC_initalized=true};
     Scoreboard *sb=&g.SYSTEM_MODULE.scoreboard;
     ScoreboardEntry rows[MAX_SCOREBOARD];
-    legacy=1;assert(scoreboard_init(sb)==0&&scoreboard_snapshot(sb,rows)==1&&!strcmp(rows[0].job_id,"legacy"));
+    legacy=1;assert(scoreboard_init(sb)==0&&scoreboard_snapshot(sb,rows)==2&&!strcmp(rows[0].job_id,"legacy"));
+    assert(!rows[1].extranonce2[0] && rows[1].nonce==2788004408u && rows[1].version_bits==9273344);
 
     // Top shares accumulate in RAM. Neither the writer nor an attempted
     // checkpoint may hit flash while the ASIC is working.
@@ -114,7 +117,7 @@ int main(void)
     reason=ESP_RST_POWERON;
     assert(scoreboard_init(sb)==0&&scoreboard_snapshot(sb,rows)==20&&rows[0].nonce==25);
     storage[12]^=1;
-    assert(scoreboard_init(sb)==0&&scoreboard_snapshot(sb,rows)==1&&!strcmp(rows[0].job_id,"legacy"));
+    assert(scoreboard_init(sb)==0&&scoreboard_snapshot(sb,rows)==2&&!strcmp(rows[0].job_id,"legacy"));
     puts("PASS stats: warm/torn best record, legacy upgrade, no active or candidate flash writes, retry and coalescing, cold recovery");
 }
 '''

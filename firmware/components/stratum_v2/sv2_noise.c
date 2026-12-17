@@ -549,8 +549,8 @@ int sv2_noise_handshake(sv2_noise_ctx_t *ctx, esp_transport_handle_t transport,
     return 0;
 }
 
-int sv2_noise_send(sv2_noise_ctx_t *ctx, esp_transport_handle_t transport,
-                   const uint8_t *frame, int frame_len)
+int sv2_noise_send_timed(sv2_noise_ctx_t *ctx, esp_transport_handle_t transport,
+                   const uint8_t *frame, int frame_len, int64_t *write_start)
 {
     if (!ctx || !ctx->handshake_complete || !frame || frame_len < SV2_FRAME_HEADER_SIZE || frame_len > SV2_FRAME_HEADER_SIZE + 65519) {
         return -1;
@@ -593,9 +593,16 @@ int sv2_noise_send(sv2_noise_ctx_t *ctx, esp_transport_handle_t transport,
         return -1;
     }
 
+    if (write_start) *write_start = esp_timer_get_time();
     int ret = noise_send_all(transport, out, total_len);
     if (out != small_out) free(out);
     return ret;
+}
+
+int sv2_noise_send(sv2_noise_ctx_t *ctx, esp_transport_handle_t transport,
+                   const uint8_t *frame, int frame_len)
+{
+    return sv2_noise_send_timed(ctx, transport, frame, frame_len, NULL);
 }
 
 int sv2_noise_recv(sv2_noise_ctx_t *ctx, esp_transport_handle_t transport,

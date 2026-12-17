@@ -493,7 +493,11 @@ esp_err_t TPS546_init(TPS546_CONFIG config)
     if (alert_err == ESP_OK) {
         ESP_LOGW(TAG, "SMBus alert response raw=0x%02X decoded 7-bit address=0x%02X", alert_response, alert_response >> 1);
     } else {
-        ESP_LOGI(TAG, "No SMBus alert response read: %s", esp_err_to_name(alert_err));
+        if (alert_err == ESP_ERR_INVALID_RESPONSE) {
+            ESP_LOGD(TAG, "SMBus alert address did not ACK; checking regulator registers separately");
+        } else {
+            ESP_LOGW(TAG, "SMBus alert transaction: %s", esp_err_to_name(alert_err));
+        }
     }
 
     ESP_RETURN_ON_ERROR(i2c_bitaxe_add_device(TPS546_I2CADDR, &tps546_i2c_handle, TAG), TAG, "Failed to add TPS546 I2C");

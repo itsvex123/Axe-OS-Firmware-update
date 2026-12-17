@@ -204,6 +204,9 @@ void stratum_v2_close_connection(GlobalState *GLOBAL_STATE)
 #define SV2_SUBMIT_TIMING_SLOTS 1024
 static int64_t stratum_v2_submit_time_us[SV2_SUBMIT_TIMING_SLOTS] = {0};
 static uint32_t stratum_v2_submit_ids[SV2_SUBMIT_TIMING_SLOTS];
+// One writer with a transport lease. Zero means the ACK raced the write
+// or this slot has no completion. Preserve the original dashboard timer.
+static uint32_t tx_elapsed[SV2_SUBMIT_TIMING_SLOTS];
 static bool stratum_v2_error_seen[SV2_SUBMIT_TIMING_SLOTS];
 
 // Shares submitted but not yet resolved by the pool (rises while it batches acks).
@@ -223,6 +226,7 @@ static void stratum_v2_update_pending_shares(GlobalState *GLOBAL_STATE)
 // Timestamp a submitted share (for response-time measurement) and refresh pending.
 static void stratum_v2_track_submit(GlobalState *GLOBAL_STATE, uint32_t sequence_number)
 {
+    __atomic_store_n(&tx_elapsed[sequence_number % SV2_SUBMIT_TIMING_SLOTS], 0, __ATOMIC_RELAXED);
     stratum_v2_error_seen[sequence_number % SV2_SUBMIT_TIMING_SLOTS] = false;
     stratum_v2_submit_ids[sequence_number % SV2_SUBMIT_TIMING_SLOTS] = sequence_number;
     stratum_v2_submit_time_us[sequence_number % SV2_SUBMIT_TIMING_SLOTS] = esp_timer_get_time();
@@ -238,6 +242,8 @@ int stratum_v2_submit_job_share(GlobalState *state, uint32_t generation, bool ex
     // the RX task needs it to account for pool replies and install new jobs.
     esp_transport_handle_t transport = stratum_v1_transport_guard_acquire(&state->v2_transport_guard, generation);
     if (!transport) return -1;
+    unsigned slot = 0;
+    int64_t started = 0, write_start = 0;
     uint8_t buf[SV2_FRAME_HEADER_SIZE + 24 + 1 + 32];
     sv2_noise_ctx_t *noise_ctx = NULL;
     int len = -1;
@@ -256,13 +262,30 @@ int stratum_v2_submit_job_share(GlobalState *state, uint32_t generation, bool ex
         if (len >= 0) {
             conn->sequence_number++;
             stratum_v2_track_submit(state, sequence_number);
+            slot = sequence_number % SV2_SUBMIT_TIMING_SLOTS;
+            started = stratum_v2_submit_time_us[slot];
             noise_ctx = state->sv2_noise_ctx;
         }
     }
     stratum_v1_transport_guard_unlock(&state->v2_transport_guard);
-    int ret = len >= 0 ? sv2_noise_send(noise_ctx, transport, buf, len) : -1;
+    int ret = len >= 0 ? sv2_noise_send_timed(noise_ctx, transport, buf, len, &write_start) : -1;
+    int64_t done = esp_timer_get_time();
+    if (!ret && done >= started && done - started < UINT32_MAX)
+        __atomic_store_n(&tx_elapsed[slot], (uint32_t)(done - started) + 1, __ATOMIC_RELEASE);
     if (len >= 0 && ret < 0) stratum_v1_transport_guard_interrupt(&state->v2_transport_guard);
     stratum_v1_transport_guard_release(&state->v2_transport_guard);
+    // Single sender owns these counters. Never log while leasing a socket.
+    if (!ret && write_start >= started && done >= write_start) {
+        static uint32_t n;
+        static uint64_t pre_max, write_max;
+        uint64_t pre = write_start - started, write_us = done - write_start;
+        if (pre > pre_max) pre_max = pre;
+        if (write_us > write_max) write_max = write_us;
+        if (++n == 128) {
+            ESP_LOGI(TAG, "SV2 TX n=128 prep+encrypt_max=%" PRIu64 "us write_max=%" PRIu64 "us", pre_max, write_max);
+            n = 0; pre_max = write_max = 0;
+        }
+    }
     return ret;
 }
 static void snapshot_v2_context(GlobalState *state, const sv2_conn_t *conn, bool clean, bool allows_rolling,
@@ -444,7 +467,7 @@ void stratum_v2_decode_coinbase(GlobalState *GLOBAL_STATE, const sv2_ext_job_t *
 
     if (result->scriptsig) {
         if (strcmp(result->scriptsig, GLOBAL_STATE->scriptsig) != 0) {
-            ESP_LOGI(TAG, "Scriptsig: %s", result->scriptsig);
+            ESP_LOGD(TAG, "Scriptsig: %s", result->scriptsig);
             strncpy(GLOBAL_STATE->scriptsig, result->scriptsig, sizeof(GLOBAL_STATE->scriptsig) - 1);
             GLOBAL_STATE->scriptsig[sizeof(GLOBAL_STATE->scriptsig) - 1] = '\0';
         }
@@ -456,9 +479,8 @@ void stratum_v2_decode_coinbase(GlobalState *GLOBAL_STATE, const sv2_ext_job_t *
     }
 
     GLOBAL_STATE->coinbase_value_total_satoshis = result->total_value_satoshis;
-    ESP_LOGI(TAG, "Coinbase outputs: %d, total value: %llu%s",
-             result->output_count, result->total_value_satoshis,
-             result->decode_coinbase_tx ? " sats" : "");
+    if (result->decode_coinbase_tx)
+        ESP_LOGD(TAG, "Decoded Coinbase outputs: %d", result->output_count);
 
     if (result->output_count != GLOBAL_STATE->coinbase_output_count ||
         memcmp(result->outputs, GLOBAL_STATE->coinbase_outputs,
@@ -940,6 +962,37 @@ static void stratum_v2_report_connected(GlobalState *state, const sv2_conn_t *co
     stratum_v2_report_pool_target(state, conn);
 }
 
+// Bounded nearest-rank selection, no heap allocation or sorting.
+typedef struct {
+    uint32_t sample[128], used, missing, oldest_count;
+    uint64_t oldest_max;
+} ack_window;
+
+static uint32_t ack_rank(const ack_window *a, unsigned rank)
+{
+    uint32_t prefix = 0, mask = 0;
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        unsigned bins[16] = {0};
+        for (unsigned i = 0; i < 128; ++i)
+            if ((a->sample[i] & mask) == prefix)
+                ++bins[(a->sample[i] >> shift) & 15];
+        unsigned b = 0;
+        while (b < 15 && rank > bins[b]) rank -= bins[b++];
+        prefix |= (uint32_t)b << shift;
+        mask |= UINT32_C(15) << shift;
+    }
+    return prefix;
+}
+
+static int64_t completed_at(uint32_t seq)
+{
+    unsigned i = seq % SV2_SUBMIT_TIMING_SLOTS;
+    uint32_t delta = __atomic_load_n(&tx_elapsed[i], __ATOMIC_ACQUIRE);
+    if (!delta || stratum_v2_submit_ids[i] != seq || stratum_v2_error_seen[i] ||
+        stratum_v2_submit_time_us[i] <= 0) return 0;
+    return stratum_v2_submit_time_us[i] + (delta - 1);
+}
+
 static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *prepared)
 {
     const bool use_fallback = GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback;
@@ -962,7 +1015,7 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
     GLOBAL_STATE->new_stratum_version_rolling_msg = true;
     int retry_attempts = 0;
     int64_t fast_retry_after = 0;
-    fresh_work_stats ack_stats[2] = {0};
+    ack_window ack_stats[2] = {0};
     while (!protocol_coordinator_v2_should_shutdown() && retry_attempts < MAX_RETRY_ATTEMPTS) {
         esp_transport_handle_t transport;
         sv2_noise_ctx_t *noise_ctx;
@@ -970,6 +1023,7 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
         sv2_frame_header_t hdr;
         int payload_len;
         stratum_work_gate_t work_gate = {0};
+        memset(ack_stats, 0, sizeof(ack_stats));
         if (prepared) {
             transport = prepared->transport;
             noise_ctx = prepared->noise;
@@ -1088,7 +1142,7 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                         sv2_parse_submit_shares_success(recv_buf, hdr.msg_length, &channel_id, &seq, &count) != 0) break;
                     int64_t now = esp_timer_get_time();
                     bool accepted = false;
-                    int64_t acknowledged_stamp = 0;
+                    int64_t finished = 0, oldest = 0;
                     float ms = -1;
                     stratum_v1_transport_guard_lock(&GLOBAL_STATE->v2_transport_guard);
                     if (channel_id == conn->channel_id && seq < conn->sequence_number &&
@@ -1097,7 +1151,12 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                         int slot = seq % SV2_SUBMIT_TIMING_SLOTS;
                         int64_t stamp = stratum_v2_submit_time_us[slot];
                         if (stamp > 0 && now >= stamp && stratum_v2_submit_ids[slot] == seq) {
-                            acknowledged_stamp = stamp;
+                            finished = completed_at(seq);
+                            // Only label the oldest when every intervening sequence
+                            // is accounted for by this contiguous success batch.
+                            uint32_t first = conn->success_ack_seen ? conn->last_success_ack + 1 : 0;
+                            if (count > 1 && count <= SV2_SUBMIT_TIMING_SLOTS && seq - first + 1 == count)
+                                oldest = completed_at(first);
                             ms = (float)(now - stamp) / 1000.0f;
                             stratum_v2_submit_time_us[slot] = 0;
                         }
@@ -1113,16 +1172,22 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                         if (ms >= 0) {
                             GLOBAL_STATE->SYSTEM_MODULE.response_share_batch = count > UINT16_MAX ? UINT16_MAX : (uint16_t)count;
                             GLOBAL_STATE->SYSTEM_MODULE.response_time = ms;
-                            // One observation per ACK, timed against its last sequence.
-                            fresh_work_stats *a = &ack_stats[count > 1];
-                            fresh_work_record(a, acknowledged_stamp, now);
-                            if (a->count == 64) {
-                                ESP_LOGI(TAG, "SV2 ACK %s n=64 p50<=%" PRIu64 "us p99<=%" PRIu64 "us max=%" PRIu64 "us",
-                                         count > 1 ? "batch" : "single",
-                                         fresh_work_percentile_upper_us(a, 50),
-                                         fresh_work_percentile_upper_us(a, 99), a->max_us);
-                                *a = (fresh_work_stats){0};
-                            }
+                            ack_window *a = &ack_stats[count > 1];
+                            if (finished && now >= finished && now - finished <= UINT32_MAX) {
+                                a->sample[a->used++] = (uint32_t)(now - finished);
+                                if (oldest && oldest <= finished) {
+                                    uint64_t age = now - oldest;
+                                    if (age > a->oldest_max) a->oldest_max = age;
+                                    a->oldest_count++;
+                                }
+                                if (a->used == 128) {
+                                    ESP_LOGI(TAG, "SV2 post-write ACK %s n=128 p50=%" PRIu32 "us p99=%" PRIu32 "us max=%" PRIu32 "us oldest_n=%" PRIu32 " oldest_max=%" PRIu64 "us missing=%" PRIu32,
+                                             count > 1 ? "batch-last" : "single", ack_rank(a,64),
+                                             ack_rank(a,127), ack_rank(a,128), a->oldest_count,
+                                             a->oldest_max, a->missing);
+                                    *a = (ack_window){0};
+                                }
+                            } else a->missing++;
                             ESP_LOGD(TAG, "Shares accepted: %lu (%.1f ms)", (unsigned long)count, ms);
                         }
                     }

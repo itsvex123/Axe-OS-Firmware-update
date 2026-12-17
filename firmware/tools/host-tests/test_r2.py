@@ -60,7 +60,7 @@ typedef struct{uint32_t msg_length;}sv2_frame_header_t;
 static void sv2_parse_frame_header(const uint8_t*buf,sv2_frame_header_t*hdr){(void)buf;hdr->msg_length=receive_length;}
 static int noise_decrypt(const uint8_t*k,uint64_t nonce,const uint8_t*a,size_t alen,const uint8_t*p,size_t n,uint8_t*out){(void)k;(void)nonce;(void)a;(void)alen;assert(n>=16);memcpy(out,p,n-16);return 0;}
 #define RECV_TIMEOUT_MS 180000
-'''+ '\n'.join(function(s,n) for n in ['noise_recv_until','noise_recv_exact','noise_send_all','sv2_noise_send','sv2_noise_recv'])+r'''
+'''+ '\n'.join(function(s,n) for n in ['noise_recv_until','noise_recv_exact','noise_send_all','sv2_noise_send_timed','sv2_noise_send','sv2_noise_recv'])+r'''
 static void reset(void){count=pos=calls=closes=wire_len=allocations=crypto_calls=crypto_fail=0;now=step=0;}
 int main(void){uint8_t data[1024];memset(data,0xa5,sizeof data);void*t=(void*)1;
  reset();count=3;script[0]=1;script[1]=2;script[2]=3;assert(!noise_send_all(t,data,10));assert(calls==4&&wire_len==10&&!memcmp(wire,data,10));

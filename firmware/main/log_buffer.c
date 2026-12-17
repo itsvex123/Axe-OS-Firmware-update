@@ -164,6 +164,26 @@ static int log_buffer_vprintf(const char *format, va_list args)
         }
     }
 
+    // Only complete HTTP receive-reset lines. Do not hide transport
+    // errors, split log fragments or unrelated errno values.
+    if (output == s_vprintf_buffer && needed >= 44 && needed < 160 &&
+        strchr(output, '\n') && !strchr(output, '\n')[1]) {
+        const char *msg = strstr(output, "httpd_txrx: httpd_sock_err: error in recv : 104");
+        if (msg) {
+            const char *tail = msg + strlen("httpd_txrx: httpd_sock_err: error in recv : 104");
+            if (!strcmp(tail, "\n") || !strcmp(tail, "\033[0m\n")) {
+                static uint32_t resets;
+                ++resets;
+                if (resets > 1 && resets % 16 != 0) {
+                    xSemaphoreGiveRecursive(s_log_mutex);
+                    return needed;
+                }
+                if (resets > 1)
+                    needed = snprintf(output, sizeof(s_vprintf_buffer),
+                                      "W httpd_txrx: HTTP receive resets (104) total=%" PRIu32 "\n", resets);
+            }
+        }
+    }
     if (output) {
         ring_write(output, needed);
         websocket_log_notify();

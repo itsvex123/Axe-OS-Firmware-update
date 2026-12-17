@@ -13,6 +13,12 @@ int main(void) {
     assert(s.count == 2 && s.total_us == 400 && s.max_us == 300);
     s.count = UINT32_MAX; fresh_work_record(&s, 1, 2); assert(s.total_us == 400);
     s.count = 0; s.total_us = UINT64_MAX; fresh_work_record(&s, 1, 2); assert(!s.count);
+    fresh_work_stats bins={0};
+    for(int i=0;i<126;i++) fresh_work_record(&bins,1,2002);
+    fresh_work_record(&bins,1,7876); fresh_work_record(&bins,1,9001);
+    assert(fresh_work_percentile_upper_us(&bins,50)==2125);
+    assert(fresh_work_percentile_upper_us(&bins,99)==7875);
+    assert(fresh_work_percentile_upper_us(&bins,100)==9000);
     work_queue q; queue_init(&q); q.free_fn = work_item_free;
     unsigned skipped = 123;
     assert(!queue_dequeue_newest_timeout(&q, 0, &skipped) && skipped == 0);

@@ -63,13 +63,26 @@ esp_err_t scoreboard_init(Scoreboard *scoreboard)
             retained.data.version = SCOREBOARD_VERSION;
             for (int i = 0; i < MAX_SCOREBOARD; i++) {
                 char *line = nvs_config_get_string_indexed(NVS_CONFIG_SCOREBOARD, i);
-                if (!line || !*line) { free(line); break; }
+                if (!line || !*line) { free(line); continue; }
                 ScoreboardEntry entry = {0};
-                if (sscanf(line, "%lf;%31[^;];%64[^;];%" SCNu32 ";%" SCNu32 ";%" SCNu32,
-                           &entry.difficulty, entry.job_id, entry.extranonce2, &entry.ntime,
-                           &entry.nonce, &entry.version_bits) == 6 &&
-                    entry.difficulty > 0.0 && isfinite(entry.difficulty))
+                // Legacy SV2 Standard rows have no extranonce ("job;;time").
+                // A scanset cannot match an empty field. Preserve delimiters.
+                int pos = 0;
+                if (sscanf(line, "%lf;%31[^;];%n", &entry.difficulty, entry.job_id, &pos) != 2 || !pos) {
+                    free(line);
+                    continue;
+                }
+                const char *en = line + pos;
+                const char *end = strchr(en, ';');
+                int tail = 0;
+                if (end && (size_t)(end - en) < sizeof(entry.extranonce2) &&
+                    sscanf(end + 1, "%" SCNu32 ";%" SCNu32 ";%" SCNu32 "%n",
+                           &entry.ntime, &entry.nonce, &entry.version_bits, &tail) == 3 &&
+                    tail > 0 && !end[1 + tail] &&
+                    entry.difficulty > 0.0 && isfinite(entry.difficulty)) {
+                    memcpy(entry.extranonce2, en, (size_t)(end - en));
                     retained.data.entries[retained.data.count++] = entry;
+                }
                 free(line);
             }
             retained.crc = scoreboard_crc(&retained.data);

@@ -131,17 +131,24 @@ static stratum_v1_transport_guard_t *share_guard(GlobalState *state, const pendi
     return share->kind == WORK_V1 ? &state->v1_transport_guard : &state->v2_transport_guard;
 }
 
+// Only the sender mutates these totals. Count final outcomes, never retries.
+static uint32_t discarded_total, failed_total, timeout_total;
+static void note_result(int result)
+{
+    if (result == STRATUM_WRITE_DISCARDED) ++discarded_total;
+    else if (result < 0 && result != STRATUM_WRITE_DEFERRED) ++failed_total;
+}
 static void share_latency_record(int64_t received, int64_t sent)
 {
     static fresh_work_stats stats;
-    static int64_t last_log_us;
+
     fresh_work_record(&stats, received, sent);
-    if (sent - last_log_us < INT64_C(60000000)) return;
-    ESP_LOGI(TAG, "Nonce to socket: n=%" PRIu32 " p50<=%" PRIu64 "us p99<=%" PRIu64 "us max=%" PRIu64 "us",
+    if (stats.count < 128) return;
+    ESP_LOGI(TAG, "Nonce to socket: n=%" PRIu32 " p50<=%" PRIu64 "us p99<=%" PRIu64 "us max=%" PRIu64 "us lifetime_discard=%" PRIu32 " failed=%" PRIu32 " timeout=%" PRIu32,
              stats.count, fresh_work_percentile_upper_us(&stats, 50),
-             fresh_work_percentile_upper_us(&stats, 99), stats.max_us);
+             fresh_work_percentile_upper_us(&stats, 99), stats.max_us, discarded_total, failed_total, timeout_total);
     stats = (fresh_work_stats){0};
-    last_log_us = sent;
+
 }
 
 static int send_pending(GlobalState *state, const pending_share *share, bool candidate)
@@ -206,6 +213,7 @@ static void sender_task(void *arg)
                 ret = send_pending(state, &candidate, true);
                 if (ret == STRATUM_WRITE_DEFERRED) vTaskDelay(1);
             } while (ret == STRATUM_WRITE_DEFERRED);
+            note_result(ret);
             atomic_store_explicit(&candidate_in_flight, 0, memory_order_release);
             continue;
         }
@@ -236,11 +244,13 @@ static void sender_task(void *arg)
         if (holding) {
             int ret = send_pending(state, held_ordinary, false);
             if (ret != STRATUM_WRITE_DEFERRED) {
+                note_result(ret);
                 holding = false;
                 continue;
             }
             if (share_sender_candidate_busy()) continue;
             if (esp_timer_get_time() - held_since >= INT64_C(5000000)) {
+                ++timeout_total;
                 stratum_v1_transport_guard_interrupt_work(share_guard(state, held_ordinary), held_ordinary->generation);
                 holding = false;
                 continue;

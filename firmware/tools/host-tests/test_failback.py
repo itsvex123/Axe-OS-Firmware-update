@@ -118,6 +118,11 @@ static int sv2_noise_send(sv2_noise_ctx_t *n,esp_transport_handle_t t,const uint
     n->send++;
     return 0;
 }
+static int sv2_noise_send_timed(sv2_noise_ctx_t *n,esp_transport_handle_t t,const uint8_t *frame,int len,int64_t *start)
+{
+    *start=esp_timer_get_time();
+    return sv2_noise_send(n,t,frame,len);
+}
 static int sv2_noise_recv(sv2_noise_ctx_t *n,esp_transport_handle_t t,uint8_t *hdr,
                           uint8_t *buf,int cap,int *len,int64_t deadline)
 {
@@ -223,6 +228,18 @@ static void ack(unsigned seq,unsigned count,unsigned flags)
 }
 int main(void)
 {
+    ack_window w={0};
+    for(unsigned i=0;i<128;i++) w.sample[(i*37)%128]=1000000+i*8000;
+    assert(ack_rank(&w,64)==1504000 && ack_rank(&w,127)==2008000);
+    w.sample[(127*37)%128]=UINT32_MAX;
+    assert(ack_rank(&w,128)==UINT32_MAX);
+    stratum_v2_submit_ids[0]=1024;
+    stratum_v2_submit_time_us[0]=100;
+    assert(!completed_at(1024));
+    tx_elapsed[0]=21;
+    assert(!completed_at(0) && completed_at(1024)==120);
+    stratum_v2_error_seen[0]=true;
+    assert(!completed_at(1024));
     for (unsigned ext=0;ext<2;ext++){
         GlobalState g={0};init(&g,ext);setup(ext,1,4);
         for(unsigned id=42;id<42+8*8;id+=8)future(ext,id,11);
@@ -231,7 +248,7 @@ int main(void)
         assert(active_job_id_seen(p->conn,42));
         activate_job(12,42,0x1d00ffff); // replay cannot invalidate the working chip
         if(!ext){
-            ack(9,10,SV2_CHANNEL_MSG_FLAG);ack(9,10,SV2_CHANNEL_MSG_FLAG);
+            ack(9,10,SV2_CHANNEL_MSG_FLAG);ack(8,1,SV2_CHANNEL_MSG_FLAG);ack(9,10,SV2_CHANNEL_MSG_FLAG);
             ack(10,99,SV2_CHANNEL_MSG_FLAG);ack(10,1,0);
             for(unsigned i=0;i<2;i++){Frame*f=frame(SV2_MSG_SUBMIT_SHARES_ERROR,SV2_CHANNEL_MSG_FLAG,10);
                 u32(f->buf,11);u32(f->buf+4,10);f->buf[8]=1;f->buf[9]='x';}

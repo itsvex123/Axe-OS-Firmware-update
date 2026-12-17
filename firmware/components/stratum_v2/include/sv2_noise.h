@@ -23,6 +23,8 @@ int sv2_noise_handshake(sv2_noise_ctx_t *ctx, esp_transport_handle_t transport,
 // Send an SV2 frame (header + payload) encrypted via Noise.
 // frame points to the complete plaintext frame (header + payload).
 // Returns 0 on success, -1 on error.
+int sv2_noise_send_timed(sv2_noise_ctx_t *ctx, esp_transport_handle_t transport,
+                   const uint8_t *frame, int frame_len, int64_t *write_start);
 int sv2_noise_send(sv2_noise_ctx_t *ctx, esp_transport_handle_t transport,
                    const uint8_t *frame, int frame_len);
 
