@@ -165,6 +165,7 @@ static bool generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
     if (!calculate_merkle_root_hash(coinbase_tx_hash, (uint8_t(*)[32])notification->merkle_branches,
                                     notification->n_merkle_branches, merkle_root)) return false;
 
+    if (!v1_work_matches(GLOBAL_STATE, connection_generation)) return false;
     bm_job *next_job = malloc(sizeof(bm_job));
 
     if (next_job == NULL) {
@@ -197,7 +198,8 @@ static bool generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
         !v1_work_matches(GLOBAL_STATE, connection_generation)) {
         // Clean up the job since we're not sending it
         // Note: This job was never stored in active_jobs, so it's safe to free
-        ESP_LOGW(TAG, "ASIC not initialized, skipping job send");
+        if (!GLOBAL_STATE->ASIC_initalized) ESP_LOGW(TAG, "ASIC unavailable during job handoff");
+        else ESP_LOGD(TAG, "Superseded work dropped before UART");
         free(next_job->jobid);
         free(next_job->extranonce2);
         free(next_job);
@@ -242,7 +244,6 @@ static bool generate_work_sv2(GlobalState *GLOBAL_STATE, sv2_job_t *sv2_job, dou
     snprintf(jobid_str, sizeof(jobid_str), "%" PRIu32, sv2_job->job_id);
     next_job->jobid = strdup(jobid_str);
     next_job->extranonce2 = strdup(""); // unused in SV2 standard
-    next_job->version_mask = version_mask;
 
     if (next_job->jobid == NULL || next_job->extranonce2 == NULL) {
         ESP_LOGE(TAG, "Failed to allocate SV2 job metadata");
@@ -253,7 +254,8 @@ static bool generate_work_sv2(GlobalState *GLOBAL_STATE, sv2_job_t *sv2_job, dou
     }
 
     if (!GLOBAL_STATE->ASIC_initalized || !stratum_v1_transport_guard_job_matches(&GLOBAL_STATE->v2_transport_guard, next_job->v2_connection_generation)) {
-        ESP_LOGW(TAG, "ASIC not initialized, skipping SV2 job send");
+        if (!GLOBAL_STATE->ASIC_initalized) ESP_LOGW(TAG, "ASIC unavailable during job handoff");
+        else ESP_LOGD(TAG, "Superseded work dropped before UART");
         free(next_job->jobid);
         free(next_job->extranonce2);
         free(next_job);
@@ -270,12 +272,6 @@ static bool generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *ext_
 {
     if (!GLOBAL_STATE->ASIC_initalized) return false;
 
-    bm_job *next_job = calloc(1, sizeof(bm_job));
-    if (!next_job) {
-        ESP_LOGE(TAG, "Failed to allocate memory for SV2 ext job");
-        return false;
-    }
-
     uint32_t version_mask = ext_job->context.version_mask;
 
     // Derive extranonce_2 from counter
@@ -283,7 +279,7 @@ static bool generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *ext_
     uint8_t extranonce_2_len = ext_job->context.extranonce_size;
     uint8_t extranonce_2[32];
     if (extranonce_2_len > sizeof(extranonce_2)) {
-        free(next_job); ESP_LOGE(TAG, "SV2 extranonce exceeds buffer"); return false;
+        ESP_LOGE(TAG, "SV2 extranonce exceeds buffer"); return false;
     }
     memset(extranonce_2, 0, sizeof(extranonce_2));
     // Encode counter as big-endian bytes
@@ -300,7 +296,7 @@ static bool generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *ext_
         extranonce_2, extranonce_2_len,
         ext_job->coinbase_suffix, ext_job->coinbase_suffix_len,
         coinbase_tx_hash)) {
-        free(next_job); ESP_LOGE(TAG, "SV2 coinbase hashing failed"); return false;
+        ESP_LOGE(TAG, "SV2 coinbase hashing failed"); return false;
     }
 
     // Compute merkle root
@@ -308,7 +304,16 @@ static bool generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *ext_
     if (!calculate_merkle_root_hash(coinbase_tx_hash,
                                     (const uint8_t (*)[32])ext_job->merkle_path,
                                     ext_job->merkle_path_count, merkle_root)) {
-        free(next_job); return false;
+        return false;
+    }
+
+    if (!stratum_v1_transport_guard_job_matches(&GLOBAL_STATE->v2_transport_guard, ext_job->context.generation)) {
+        return false;
+    }
+    bm_job *next_job = calloc(1, sizeof(bm_job));
+    if (!next_job) {
+        ESP_LOGE(TAG, "Failed to allocate memory for SV2 ext job");
+        return false;
     }
 
     // Fill bm_job fields
@@ -336,7 +341,6 @@ static bool generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *ext_
     char en2_hex[65];
     bin2hex(extranonce_2, extranonce_2_len, en2_hex, sizeof(en2_hex));
     next_job->extranonce2 = strdup(en2_hex);
-    next_job->version_mask = version_mask;
 
     if (next_job->jobid == NULL || next_job->extranonce2 == NULL) {
         ESP_LOGE(TAG, "Failed to allocate SV2 extended job metadata");
@@ -347,7 +351,8 @@ static bool generate_work_sv2_ext(GlobalState *GLOBAL_STATE, sv2_ext_job_t *ext_
     }
 
     if (!GLOBAL_STATE->ASIC_initalized || !stratum_v1_transport_guard_job_matches(&GLOBAL_STATE->v2_transport_guard, next_job->v2_connection_generation)) {
-        ESP_LOGW(TAG, "ASIC not initialized, skipping SV2 ext job send");
+        if (!GLOBAL_STATE->ASIC_initalized) ESP_LOGW(TAG, "ASIC unavailable during job handoff");
+        else ESP_LOGD(TAG, "Superseded work dropped before UART");
         free(next_job->jobid);
         free(next_job->extranonce2);
         free(next_job);
