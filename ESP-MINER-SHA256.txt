@@ -1,1 +1,1 @@
-e804b994abf38bef4f9e71be51d57ef3b264697a0549de27639ce1aa04e0a423  esp-miner.bin
+c0e7125243fdd954c1ff6ed0f8cfa02f1dd28aee73f15d68121d3f73d15fd217  esp-miner.bin
