@@ -56,3 +56,6 @@ fi
 python3 tools/host-tests/test_gamma_tx.py
 python3 tools/host-tests/test_manual_controls.py
 python3 tools/host-tests/test_voltage_commands.py
+
+gcc "${flags[@]}" -Imain/tasks -Icomponents/asic/include -Icomponents/stratum/include tools/host-tests/test_gamma_stress.c -lm -o "$build_dir/gamma_stress"
+"$build_dir/gamma_stress"
