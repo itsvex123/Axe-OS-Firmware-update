@@ -1,5 +1,6 @@
 #include "bm1370_rx.h"
 #include "bm1370.h"
+#include "gamma_schedule.h"
 
 #include "crc.h"
 #include "global_state.h"
@@ -182,6 +183,12 @@ void BM1370_set_hash_counting_number(uint32_t hcn) {
 
 void BM1370_set_nonce_space(double nonce_percent, float frequency, uint16_t asic_count, uint16_t cores) 
 {   
+    if (asic_count == 1 && cores == 128 && nonce_percent == 1.0) {
+        uint32_t hcn = gamma601_hcn(frequency);
+        if (hcn) BM1370_set_hash_counting_number(hcn);
+        else ESP_LOGE(TAG, "Invalid BM1370 PLL frequency for HCN");
+        return;
+    }
     int cores_up = _next_power_of_two(cores);
     int asic_count_up =  _next_power_of_two(asic_count);
 

@@ -100,11 +100,12 @@ int STRATUM_V1_submit_prepared(void *transport,int uid,bool opportunistic,
  *sent=10000001;
  return 1;
 }
-int stratum_v2_submit_leased(GlobalState *state,esp_transport_handle_t transport,uint32_t generation,bool extended,uint32_t id,uint32_t nonce,uint32_t ntime,uint32_t version,const uint8_t *en2,uint8_t length) {
+int stratum_v2_submit_leased(GlobalState *state,esp_transport_handle_t transport,uint32_t generation,bool extended,uint32_t id,uint32_t nonce,uint32_t ntime,uint32_t version,const uint8_t *en2,uint8_t length,uint64_t *sent) {
  assert(transport==(void*)1 && generation==active_generation && id==42);
  assert(v2_acquired==v2_released+1 && nonce==300+v2_sent);
  (void)extended;(void)ntime;(void)version;(void)en2;(void)length;
  ++v2_sent;
+ *sent=10000001;
  stratum_v1_transport_guard_release(&state->v2_transport_guard);
  return 0;
 }

@@ -54,10 +54,18 @@ export class LogsComponent implements OnInit, OnDestroy, AfterViewChecked {
         next: (val) => {
           this.logBuffer += val;
 
-          // Only process when we have a complete line (ending with newline)
-          if (this.logBuffer.endsWith('\n')) {
-            const completeLine = this.logBuffer;
-            this.logBuffer = '';
+          // One frame may carry several complete lines, or a partial record.
+          const lastNewline = this.logBuffer.lastIndexOf('\n');
+          if (lastNewline < 0) {
+            // Bound partial records even if the peer never sends a newline.
+            this.logBuffer = this.logBuffer.slice(-512 * 1024);
+            return;
+          }
+          const completeLines = this.logBuffer.slice(0, lastNewline + 1).split('\n');
+          this.logBuffer = this.logBuffer.slice(lastNewline + 1);
+          completeLines.pop();
+          for (const line of completeLines) {
+            const completeLine = line + '\n';
 
             const matches = completeLine.matchAll(/\[(\d+;\d+)m(.*?)(?=\[|\n|$)/g);
             let className = 'ansi-white'; // default color

@@ -6,6 +6,7 @@
 static mining_health_sample sample;
 static mining_health_state state;
 static mining_health_status tick(unsigned sec) {
+    sample.total_time_us=(uint64_t)sec*1000000;
     for (unsigned i=0;i<4;i++) sample.domain_time_us[i]=(uint64_t)sec*1000000;
     return mining_health_update(&state,&sample,(uint64_t)sec*1000000);
 }
@@ -47,5 +48,16 @@ int main(void) {
     assert(tick(373)==HEALTH_WARMUP);
     assert(tick(433)==HEALTH_OK);
     assert(tick(1)==HEALTH_WARMUP); // monotonic-clock rollback fails closed
+    sample.total_ghs=970;
+    for(unsigned i=0;i<4;i++)sample.domain_ghs[i]=300;
+    sample.domain_ghs[0]=70;
+    assert(tick(2)==HEALTH_WARMUP);
+    assert(tick(62)==HEALTH_OK);
+    assert(tick(122)==HEALTH_WEAK_DOMAIN);
+    sample.total_time_us=110000000;
+    assert(mining_health_update(&state,&sample,123000000)==HEALTH_STALE);
+    sample.total_ghs=9000;assert(tick(123)==HEALTH_STALE);
+    sample.total_ghs=970;sample.domain_ghs[0]=300; // total mismatch
+    assert(tick(124)==HEALTH_STALE);
     puts("PASS: health warmup, persistence, stale/invalid telemetry, pause, recovery, rotating domains, clock rollback");
 }

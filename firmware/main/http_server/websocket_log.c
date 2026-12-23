@@ -40,7 +40,8 @@ void websocket_log_task(void *pvParameters)
 
         // Catch up with all new logs in the buffer
         while (true) {
-            size_t read_len = log_buffer_read_absolute(&last_read_abs, scratch_buf, WS_LOG_CHUNK_SIZE);
+            uint64_t next_read_abs = last_read_abs;
+            size_t read_len = log_buffer_read_absolute(&next_read_abs, scratch_buf, WS_LOG_CHUNK_SIZE);
             if (read_len == 0) {
                 break;
             }
@@ -51,7 +52,12 @@ void websocket_log_task(void *pvParameters)
             ws_pkt.len = read_len;
             ws_pkt.type = HTTPD_WS_TYPE_TEXT;
 
-            websocket_broadcast(WS_TYPE_LOGS, &ws_pkt);
+            // A busy HTTP server must not consume unsent logs. Retry at the next wake.
+            if (!websocket_broadcast(WS_TYPE_LOGS, &ws_pkt)) {
+                vTaskDelay(pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1);
+                break;
+            }
+            last_read_abs = next_read_abs;
         }
     }
 

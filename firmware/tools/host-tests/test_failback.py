@@ -25,6 +25,7 @@ prefix = r'''
 #include "work_queue.h"
 #include "mining_target.h"
 #include "stratum_work_gate.h"
+#include "stratum_write.h"
 #include "sv2_protocol.h"
 #define BM1397 1
 #define STRATUM_DEFAULT_VERSION_MASK 0x1fffe000u
@@ -67,7 +68,20 @@ static int64_t ticks, time_per_frame, last_deadline;
 static void (*receive_hook)(void);
 static esp_transport_handle_t last_transport;
 static sv2_noise_ctx_t *last_noise;
-static void quiet_log(const char *tag, const char *fmt, ...) {(void)tag;(void)fmt;}
+static unsigned final_credit_logs, final_credit_batches;
+static uint64_t final_credit_sum;
+static void quiet_log(const char *tag, const char *fmt, ...) {
+    (void)tag;
+    if (strncmp(fmt,"SV2 credited difficulty final",29)==0) {
+        va_list ap;va_start(ap,fmt);
+        (void)va_arg(ap,uint32_t);
+        final_credit_batches=va_arg(ap,uint32_t);
+        final_credit_sum=va_arg(ap,uint64_t);
+        assert(!va_arg(ap,int));
+        va_end(ap);
+        ++final_credit_logs;
+    }
+}
 #define ESP_LOGI quiet_log
 #define ESP_LOGD quiet_log
 #define ESP_LOGW quiet_log
@@ -97,9 +111,9 @@ static esp_transport_handle_t esp_transport_tcp_init(void)
 static esp_transport_handle_t stratum_socket_connect_pool(const char *url,uint16_t port,int ms,
      esp_transport_handle_t(*create)(void*),void*ctx,int *family)
 { assert(url&&port&&ms==5000); if(family)*family=AF_INET6; return create(ctx); }
-static int esp_transport_get_socket(esp_transport_handle_t t) { assert(t);return -1;}
-static void esp_transport_close(esp_transport_handle_t t) {assert(t);closes++;}
-static void esp_transport_destroy(esp_transport_handle_t t) {assert(t);destroys++;free(t);}
+int esp_transport_get_socket(esp_transport_handle_t t) { assert(t);return -1;}
+int esp_transport_close(esp_transport_handle_t t) {assert(t);closes++;return 0;}
+int esp_transport_destroy(esp_transport_handle_t t) {assert(t);destroys++;free(t);return 0;}
 static sv2_noise_ctx_t *sv2_noise_create(void)
 {last_noise=calloc(1,sizeof(*last_noise));return last_noise;}
 static void sv2_noise_destroy(sv2_noise_ctx_t *n) {noise_frees++;free(n);}
@@ -206,6 +220,7 @@ static void init(GlobalState *g,bool ext)
     success=fail=exited=clock_starts=notified=activated=accepted=rejected=0;
     stop=exhaust_sets_stop=notify_to_adopt=false;live_wifi=clock_ready=key_ok=handshake_ok=true;
     ticks=1;time_per_frame=100;last_deadline=0;receive_hook=NULL;
+    final_credit_logs=final_credit_batches=0;final_credit_sum=0;
 }
 static void teardown(GlobalState *g)
 {
@@ -223,18 +238,39 @@ static void seed_submits(void)
     esp_transport_handle_t lease=stratum_v1_transport_guard_acquire(&g->v2_transport_guard,stale);
     assert(lease);
     ++g->v2_transport_guard.generation;
-    assert(stratum_v2_submit_leased(g,lease,stale,false,42,123,1700000000,0x20000000,NULL,0)<0);
+    uint64_t sent=1;
+    assert(stratum_v2_submit_leased(g,lease,stale,false,42,123,1700000000,0x20000000,NULL,0,&sent)==STRATUM_WRITE_DISCARDED && sent==0);
     assert(g->sv2_conn->sequence_number==0);
     for(unsigned i=0;i<11;i++)assert(stratum_v2_submit_leased(g,stratum_v1_transport_guard_acquire(&g->v2_transport_guard,g->v2_transport_guard.generation),g->v2_transport_guard.generation,
-        false,42,i,1700000000,0x20000000,NULL,0)==0);
+        false,42,i,1700000000,0x20000000,NULL,0,&sent)==0 && sent>0);
 }
 static void ack(unsigned seq,unsigned count,unsigned flags)
 {
     Frame*f=frame(SV2_MSG_SUBMIT_SHARES_SUCCESS,flags,20);
-    u32(f->buf,11);u32(f->buf+4,seq);u32(f->buf+8,count);
+    u32(f->buf,11);u32(f->buf+4,seq);u32(f->buf+8,count);u32(f->buf+12,count*140);
 }
 int main(void)
 {
+    int64_t next_fast=0;
+    assert(!stratum_fast_retry(false,1,true,100,&next_fast));
+    assert(!stratum_fast_retry(true,2,true,100,&next_fast));
+    assert(!stratum_fast_retry(true,1,false,100,&next_fast));
+    assert(stratum_fast_retry(true,1,true,100,&next_fast));
+    assert(next_fast==60000100);
+    assert(!stratum_fast_retry(true,1,true,60000099,&next_fast));
+    assert(stratum_fast_retry(true,1,true,60000100,&next_fast));
+    assert(!stratum_fast_retry(true,1,true,INT64_MAX,&next_fast));
+    uint8_t credit_frame[21]={0};
+    u32(credit_frame,11);u32(credit_frame+4,9);u32(credit_frame+8,10);
+    for (unsigned i=0;i<8;i++) credit_frame[12+i]=(uint8_t)(i+1);
+    uint32_t ch=0,seq=0,cnt=0;uint64_t credit=0;
+    assert(sv2_parse_submit_shares_success_full(credit_frame,20,&ch,&seq,&cnt,&credit)==0);
+    assert(ch==11 && seq==9 && cnt==10 && credit==UINT64_C(0x0807060504030201));
+    assert(sv2_parse_submit_shares_success_full(credit_frame,19,&ch,&seq,&cnt,&credit)<0);
+    assert(sv2_parse_submit_shares_success_full(credit_frame,21,&ch,&seq,&cnt,&credit)<0);
+    sv2_conn_t tally={0};
+    sv2_credit_batch(&tally,UINT64_MAX-2);sv2_credit_batch(&tally,5);
+    assert(tally.credited_difficulty==UINT64_MAX && tally.credited_overflow && tally.credited_batches==2);
     ack_window w={0};
     for(unsigned i=0;i<128;i++) w.sample[(i*37)%128]=1000000+i*8000;
     assert(ack_rank(&w,64)==1504000 && ack_rank(&w,127)==2008000);
@@ -273,7 +309,10 @@ int main(void)
         frame(99,0,0);
         exhaust_sets_stop=true;stratum_v2_run(&g,p);
         assert(last_deadline>0 && queue_clears==2 && g.SYSTEM_MODULE.work_received==1);
-        if(!ext)assert(g.SYSTEM_MODULE.shares_accepted==10 && rejected==1 && g.SYSTEM_MODULE.response_share_batch==10);
+        if(!ext) {
+            assert(g.SYSTEM_MODULE.shares_accepted==10 && rejected==1 && g.SYSTEM_MODULE.response_share_batch==10);
+            assert(final_credit_logs==1 && final_credit_batches==1 && final_credit_sum==1400);
+        } else assert(!final_credit_logs);
         teardown(&g);
     }
     for(unsigned invalid=0;invalid<2;invalid++) {

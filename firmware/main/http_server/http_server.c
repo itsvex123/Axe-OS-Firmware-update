@@ -138,7 +138,17 @@ static esp_err_t GET_system_logs(httpd_req_t *req)
     size_t read_bytes;
     esp_err_t res = ESP_OK;
 
-    while ((read_bytes = log_buffer_read_absolute(&abs_pos, chunk, sizeof(chunk))) > 0) {
+    // Do not chase newly produced log records forever during a download.
+    // The ring may overwrite old bytes during slow I/O; cap the export at
+    // the absolute end captured when the request began.
+    const uint64_t end_pos = log_buffer_get_total_written();
+    while (abs_pos < end_pos) {
+        size_t limit = end_pos - abs_pos < sizeof(chunk) ? (size_t)(end_pos - abs_pos) : sizeof(chunk);
+        read_bytes = log_buffer_read_absolute(&abs_pos, chunk, limit);
+        if (read_bytes == 0) break;
+        uint64_t begin = abs_pos - read_bytes;
+        if (begin >= end_pos) break;
+        if (abs_pos > end_pos) read_bytes = (size_t)(end_pos - begin);
         res = httpd_resp_send_chunk(req, chunk, read_bytes);
         if (res != ESP_OK) {
             ESP_LOGE(TAG, "Failed to send chunk: %s", esp_err_to_name(res));

@@ -13,6 +13,7 @@
 #include "mining.h"
 #include "device_config.h"
 #include "frequency_transition_bmXX.h"
+#include "gamma_schedule.h"
 
 static const char *TAG = "asic";
 
@@ -191,6 +192,16 @@ double ASIC_get_asic_job_frequency_ms(GlobalState * GLOBAL_STATE)
     }
     ESP_LOGE(TAG, "Unknown ASIC id %d — cannot compute job frequency", GLOBAL_STATE->DEVICE_CONFIG.family.asic.id);
     return 500;
+}
+
+double ASIC_get_asic_job_frequency_for_mask_ms(GlobalState *state, uint32_t mask)
+{
+    const double legacy = ASIC_get_asic_job_frequency_ms(state);
+    const AsicConfig *asic = &state->DEVICE_CONFIG.family.asic;
+    if (asic->id == BM1370 && state->DEVICE_CONFIG.family.asic_count == 1 &&
+        asic->core_count == 128 && asic->small_core_count == 2040)
+        return gamma601_job_timeout_ms(state->POWER_MANAGEMENT_MODULE.actual_frequency, mask, (unsigned)legacy);
+    return legacy;
 }
 
 void ASIC_read_registers(GlobalState * GLOBAL_STATE)

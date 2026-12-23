@@ -21,14 +21,16 @@ typedef struct {unsigned extranonce_2_len;uint32_t work_version_mask,connection_
 typedef struct {work_queue stratum_queue;bool ASIC_initalized,new_stratum_version_rolling_msg;} GlobalState;
 static jmp_buf done;static int ticks,sends,decodes,attempts,mode,target_conversions;static work_item item,item2;static mining_notify notify,notify2;static sv2_job_t job;static sv2_ext_job_t ext,ext2;static uint64_t last_en2;
 static uint32_t last_mask;
+static int expected_timeout;
 static void work_item_free_stub(void*p){(void)p;}
 #define work_item_free work_item_free_stub
-static void *queue_stub(work_queue*q,int timeout,unsigned*skipped){(void)q;(void)timeout;*skipped=0;
+static void *queue_stub(work_queue*q,int timeout,unsigned*skipped){(void)q;assert(timeout==expected_timeout);*skipped=0;
  if(ticks++==(mode>=5?6:4))longjmp(done,1);
  return ticks==1?&item:(mode>=5&&ticks==3?&item2:NULL);}
 #define queue_dequeue_newest_timeout queue_stub
 static bool work_matches(GlobalState*g,work_item*i){(void)g;(void)i;return mode!=3;}
-static int ASIC_get_asic_job_frequency_ms(GlobalState*g){(void)g;return 10;}
+static int ASIC_get_asic_job_frequency_ms(GlobalState*g){(void)g;return expected_timeout=10;}
+static int ASIC_get_asic_job_frequency_for_mask_ms(GlobalState*g,uint32_t mask){(void)g;assert(mask==last_mask);return expected_timeout=20+(mask!=0);}
 static uint32_t v1_current_work_mask(GlobalState*g,mining_notify*n){(void)g;(void)n;return ticks<2?0x2000:0x6000;}
 static void ASIC_set_version_mask(GlobalState*g,uint32_t m){(void)g;last_mask=m;}
 static bool generate_work(GlobalState*g,mining_notify*n,uint64_t e,uint32_t c,const uint8_t t[32]){(void)g;(void)c;assert(t[0]==42 && n->work_version_mask==last_mask && last_mask==(ticks<2?0x2000:0x6000));
@@ -45,7 +47,7 @@ static bool mining_extranonce_advance(uint64_t*e,unsigned width){assert(width==2
 main=r'''
 int main(void){
  for(mode=0;mode<10;mode++){
-  ticks=sends=decodes=attempts=target_conversions=0;last_en2=0;GlobalState g={.ASIC_initalized=mode!=4};notify.extranonce_2_len=mode>=5?8:2;
+  ticks=sends=decodes=attempts=target_conversions=expected_timeout=0;last_en2=0;GlobalState g={.ASIC_initalized=mode!=4};notify.extranonce_2_len=mode>=5?8:2;
   notify.extranonce_snapshot="abcd";notify.pool_difficulty=8;notify2=notify;if(mode==7)notify2.extranonce_snapshot="beef";job.context.extranonce_size=2;
   ext.context.extranonce_size=2;ext.context.generation=42;ext.ntime=9;
   ext2=ext;ext2.job_id=99;ext2.context.target[0]=3;if(mode==9)ext2.ntime++;
@@ -60,7 +62,7 @@ int main(void){
   else if(mode>=8)assert(sends==6&&decodes==2&&target_conversions==2&&last_en2==(mode==8?5:3));
   else assert(sends==0&&decodes==0);
  }
- puts("PASS dispatch: standard one-shot, stale/paused work, cached targets and V1/V2 reissue cursors");
+ puts("PASS dispatch: standard one-shot, stale/paused work, cached targets, applied-mask cadence and V1/V2 reissue cursors");
 }
 '''
 with tempfile.TemporaryDirectory() as d:

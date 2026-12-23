@@ -182,6 +182,14 @@ static void stratum_v2_reset_connection(GlobalState *GLOBAL_STATE)
     if (GLOBAL_STATE->sv2_noise_ctx) {
         sv2_noise_destroy(GLOBAL_STATE->sv2_noise_ctx); GLOBAL_STATE->sv2_noise_ctx = NULL;
     }
+    if (GLOBAL_STATE->sv2_conn && GLOBAL_STATE->sv2_conn->credited_batches) {
+        sv2_conn_t *conn = GLOBAL_STATE->sv2_conn;
+        ESP_LOGI(TAG, "SV2 credited difficulty final channel=%" PRIu32 " batches=%" PRIu32 " sum=%" PRIu64 " saturated=%d",
+                 conn->channel_id, conn->credited_batches, conn->credited_difficulty, conn->credited_overflow);
+        conn->credited_batches = 0;
+        conn->credited_difficulty = 0;
+        conn->credited_overflow = false;
+    }
     if (GLOBAL_STATE->sv2_conn) for (int i = 0; i < SV2_PENDING_JOBS_SIZE; i++) {
         sv2_ext_job_free(GLOBAL_STATE->sv2_conn->ext_pending_jobs[i]);
         GLOBAL_STATE->sv2_conn->ext_pending_jobs[i] = NULL;
@@ -235,8 +243,9 @@ static void stratum_v2_track_submit(GlobalState *GLOBAL_STATE, uint32_t sequence
 
 int stratum_v2_submit_leased(GlobalState *state, esp_transport_handle_t transport, uint32_t generation, bool extended,
                                 uint32_t job_id, uint32_t nonce, uint32_t ntime, uint32_t version,
-                                const uint8_t *extranonce, uint8_t extranonce_len)
+                                const uint8_t *extranonce, uint8_t extranonce_len, uint64_t *sent_us)
 {
+    if (sent_us) *sent_us = 0;
     // The lease pins the transport and Noise context until the send finishes.
     // In particular, never hold the connection mutex across a socket write:
     // the RX task needs it to account for pool replies and install new jobs.
@@ -268,8 +277,9 @@ int stratum_v2_submit_leased(GlobalState *state, esp_transport_handle_t transpor
     }
     stratum_v1_transport_guard_unlock(&state->v2_transport_guard);
     const int64_t encrypt_start = esp_timer_get_time();
-    int ret = len >= 0 ? sv2_noise_send_timed(noise_ctx, transport, buf, len, &write_start) : -1;
+    int ret = len >= 0 ? sv2_noise_send_timed(noise_ctx, transport, buf, len, &write_start) : STRATUM_WRITE_DISCARDED;
     int64_t done = esp_timer_get_time();
+    if (!ret && sent_us && done >= 0) *sent_us = (uint64_t)done;
     if (!ret && done >= started && done - started < UINT32_MAX)
         __atomic_store_n(&tx_elapsed[slot], (uint32_t)(done - started) + 1, __ATOMIC_RELEASE);
     if (len >= 0 && ret < 0) stratum_v1_transport_guard_interrupt(&state->v2_transport_guard);
@@ -1139,9 +1149,8 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                 // Skip only the sleep after an established session drops.
                 // Repeated failures and unqualified peers keep normal backoff.
                 const int64_t failed_at = esp_timer_get_time();
-                if (conn->has_queued_work && !work_gate.deadline_us &&
-                    retry_attempts == 1 && failed_at >= fast_retry_after && wifi_is_connected()) {
-                    fast_retry_after = failed_at + INT64_C(60000000);
+                if (stratum_fast_retry(conn->has_queued_work && !work_gate.deadline_us,
+                                       retry_attempts, wifi_is_connected(), failed_at, &fast_retry_after)) {
                     stratum_v2_reset_connection(GLOBAL_STATE);
                 } else {
                     stratum_v2_close_connection(GLOBAL_STATE);
@@ -1160,8 +1169,9 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
             if (!stratum_v2_dispatch_work(GLOBAL_STATE, conn, &hdr, recv_buf, NULL)) switch (hdr.msg_type) {
                 case SV2_MSG_SUBMIT_SHARES_SUCCESS: {
                     uint32_t channel_id, seq, count;
+                    uint64_t credited;
                     if (hdr.extension_type != SV2_CHANNEL_MSG_FLAG ||
-                        sv2_parse_submit_shares_success(recv_buf, hdr.msg_length, &channel_id, &seq, &count) != 0) break;
+                        sv2_parse_submit_shares_success_full(recv_buf, hdr.msg_length, &channel_id, &seq, &count, &credited) != 0) break;
                     int64_t now = esp_timer_get_time();
                     bool accepted = false;
                     int64_t finished = 0, oldest = 0;
@@ -1169,7 +1179,8 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                     stratum_v1_transport_guard_lock(&GLOBAL_STATE->v2_transport_guard);
                     if (channel_id == conn->channel_id && seq < conn->sequence_number &&
                         (!conn->success_ack_seen || seq > conn->last_success_ack) && count && count <= seq + 1 &&
-                        count <= conn->sequence_number - conn->resolved_shares) {
+                        count <= conn->sequence_number - conn->resolved_shares &&
+                        (!conn->success_ack_seen || count <= seq - conn->last_success_ack)) {
                         int slot = seq % SV2_SUBMIT_TIMING_SLOTS;
                         int64_t stamp = stratum_v2_submit_time_us[slot];
                         if (stamp > 0 && now >= stamp && stratum_v2_submit_ids[slot] == seq) {
@@ -1182,12 +1193,16 @@ static void stratum_v2_run(GlobalState *GLOBAL_STATE, stratum_v2_prepared_t *pre
                         conn->success_ack_seen = true;
                         conn->last_success_ack = seq;
                         conn->resolved_shares += count;
+                        sv2_credit_batch(conn, credited);
                         stratum_v2_update_pending_shares(GLOBAL_STATE);
                         accepted = true;
                     }
                     stratum_v1_transport_guard_unlock(&GLOBAL_STATE->v2_transport_guard);
                     if (accepted) {
                         GLOBAL_STATE->SYSTEM_MODULE.shares_accepted += count;
+                        if (!(conn->credited_batches % 128))
+                            ESP_LOGI(TAG, "SV2 credited difficulty channel=%" PRIu32 " batches=%" PRIu32 " sum=%" PRIu64 " saturated=%d",
+                                     conn->channel_id, conn->credited_batches, conn->credited_difficulty, conn->credited_overflow);
                         if (ms >= 0) {
                             GLOBAL_STATE->SYSTEM_MODULE.response_share_batch = count > UINT16_MAX ? UINT16_MAX : (uint16_t)count;
                             GLOBAL_STATE->SYSTEM_MODULE.response_time = ms;

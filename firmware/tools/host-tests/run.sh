@@ -20,7 +20,16 @@ timeout 20 "$build_dir/v1_transport"
 gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_v1_transport.c tools/host-tests/test_job_latency.c -o "$build_dir/job_latency"
 "$build_dir/job_latency"
 gcc "${flags[@]}" -Imain/tasks main/tasks/mining_health.c tools/host-tests/test_health.c -lm -o "$build_dir/health"
+gcc "${flags[@]}" -Icomponents/asic/include tools/host-tests/test_gamma_schedule.c -lm -o "$build_dir/gamma_schedule"
+"$build_dir/gamma_schedule"
+gcc "${flags[@]}" -Imain/tasks tools/host-tests/test_efficiency.c -lm -o "$build_dir/efficiency"
+"$build_dir/efficiency"
 "$build_dir/health"
+for source in websocket log_ring; do
+    if [ "$source" = websocket ]; then target=main/http_server/websocket.c; else target=main/log_buffer.c; fi
+    gcc -Itools/host-tests/websocket-stubs "${flags[@]}" -fno-pie -no-pie -Imain/http_server -Imain "tools/host-tests/test_$source.c" "$target" -o "$build_dir/$source"
+    "$build_dir/$source"
+done
 gcc -Itools/host-tests/power-stubs "${flags[@]}" -Icomponents/asic/include -Imain/power components/asic/pll.c components/asic/frequency_transition_bmXX.c tools/host-tests/test_power.c -lm -o "$build_dir/power"
 "$build_dir/power"
 gcc "${flags[@]}" -Icomponents/stratum/include components/stratum/version_mask.c tools/host-tests/test_version_mask.c -o "$build_dir/mask"

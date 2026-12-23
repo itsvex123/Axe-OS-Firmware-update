@@ -189,8 +189,7 @@ static int send_pending(GlobalState *state, const pending_share *share, bool can
         }
         // The SV2 submitter consumes this lease and rechecks the generation.
         ret = stratum_v2_submit_leased(state, transport, share->generation, share->kind == WORK_V2_EXTENDED,
-            share->job_id, share->nonce, share->ntime, share->version, share->payload.en2, share->en2_len);
-        if (ret == 0) sent = esp_timer_get_time();
+            share->job_id, share->nonce, share->ntime, share->version, share->payload.en2, share->en2_len, &sent);
     }
     if (sent && sent >= share->timestamp_us) {
         state->SYSTEM_MODULE.process_time = (sent - share->timestamp_us) / 1000.0f;

@@ -114,6 +114,9 @@ typedef struct sv2_conn {
     bool success_ack_seen;
     uint32_t last_success_ack;
     uint32_t resolved_shares;       // shares the pool has accepted or rejected
+    uint64_t credited_difficulty;  // pool-reported batch job difficulty, per channel
+    uint32_t credited_batches;
+    bool credited_overflow;
     uint8_t target[32]; // U256 LE target
     bool channel_opened;
     bool has_queued_work;
@@ -234,6 +237,19 @@ int sv2_parse_set_target(const uint8_t *payload, uint32_t len,
 int sv2_parse_submit_shares_success(const uint8_t *payload, uint32_t len,
                                     uint32_t *channel_id, uint32_t *last_sequence_number,
                                     uint32_t *accepted_count);
+
+// Fixed-size Success frame including pool-reported job-difficulty sum.
+int sv2_parse_submit_shares_success_full(const uint8_t *payload, uint32_t len,
+                                       uint32_t *channel_id, uint32_t *last_sequence_number,
+                                       uint32_t *accepted_count, uint64_t *shares_sum);
+static inline void sv2_credit_batch(sv2_conn_t *conn, uint64_t sum)
+{
+    if (UINT64_MAX - conn->credited_difficulty < sum) {
+        conn->credited_difficulty = UINT64_MAX;
+        conn->credited_overflow = true;
+    } else conn->credited_difficulty += sum;
+    if (conn->credited_batches < UINT32_MAX) ++conn->credited_batches;
+}
 
 int sv2_parse_submit_shares_error(const uint8_t *payload, uint32_t len,
                                   uint32_t *channel_id, uint32_t *seq_num,

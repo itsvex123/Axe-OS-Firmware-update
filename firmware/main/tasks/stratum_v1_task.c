@@ -389,6 +389,7 @@ static bool v1_prepare(GlobalState *state, const PoolConfig *pool, stratum_v1_se
 static void v1_run(GlobalState *state, const PoolConfig *pool, stratum_v1_session_t *prepared)
 {
     int retries = 0;
+    int64_t fast_retry_after = 0;
     while (!protocol_coordinator_v1_should_shutdown() && retries < MAX_RETRY_ATTEMPTS) {
         if (!prepared && (!wifi_is_connected() || !state->ASIC_initalized)) {
             vTaskDelay(pdMS_TO_TICKS(500));
@@ -411,10 +412,13 @@ static void v1_run(GlobalState *state, const PoolConfig *pool, stratum_v1_sessio
                 if (protocol_coordinator_v1_should_shutdown()) break;
             } while (v1_read_message(state, session, deadline));
         }
+        bool working_at_drop = qualified && session->work_usable;
         v1_session_close(state, session);
         prepared = NULL;
         retries++;
-        if (!protocol_coordinator_v1_should_shutdown() && retries < MAX_RETRY_ATTEMPTS)
+        if (!protocol_coordinator_v1_should_shutdown() && retries < MAX_RETRY_ATTEMPTS &&
+            !stratum_fast_retry(working_at_drop, retries, wifi_is_connected(),
+                                esp_timer_get_time(), &fast_retry_after))
             vTaskDelay(pdMS_TO_TICKS(1000));
     }
     if (prepared) v1_session_close(state, prepared);

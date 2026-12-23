@@ -368,6 +368,18 @@ int sv2_parse_submit_shares_success(const uint8_t *payload, uint32_t len,
     return 0;
 }
 
+int sv2_parse_submit_shares_success_full(const uint8_t *payload, uint32_t len,
+                                       uint32_t *channel_id, uint32_t *last_sequence_number,
+                                       uint32_t *accepted_count, uint64_t *shares_sum)
+{
+    if (len != 20 || !payload || !channel_id || !last_sequence_number ||
+        !accepted_count || !shares_sum) return -1;
+    int ret = sv2_parse_submit_shares_success(payload, len, channel_id,
+                                              last_sequence_number, accepted_count);
+    if (!ret) *shares_sum = read_u64_le(payload + 12);
+    return ret;
+}
+
 int sv2_parse_submit_shares_error(const uint8_t *payload, uint32_t len,
                                   uint32_t *channel_id, uint32_t *seq_num,
                                   char *error_code, size_t error_code_size)

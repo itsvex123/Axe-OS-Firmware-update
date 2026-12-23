@@ -47,6 +47,14 @@ static char s_vprintf_buffer[2048];
 static void ring_write(const char *data, size_t len)
 {
     if (len == 0) return;
+    // A single oversized formatted record can only retain its final ring's
+    // worth of bytes; advance the absolute cursor for the dropped prefix.
+    if (len > LOG_BUFFER_SIZE) {
+        size_t skip = len - LOG_BUFFER_SIZE;
+        data += skip;
+        s_header.total_written += skip;
+        len = LOG_BUFFER_SIZE;
+    }
 
     size_t write_offset = s_header.total_written % LOG_BUFFER_SIZE;
     size_t till_end = LOG_BUFFER_SIZE - write_offset;
@@ -70,6 +78,7 @@ static void ring_write(const char *data, size_t len)
 
 static void stdout_flush_task(void *arg)
 {
+    (void)arg;
     char flush_buf[512];
 
     while (1) {
@@ -148,18 +157,18 @@ static int log_buffer_vprintf(const char *format, va_list args)
         return 0;
     }
 
-    if (needed < sizeof(s_vprintf_buffer)) {
+    if ((size_t)needed < sizeof(s_vprintf_buffer)) {
         output = s_vprintf_buffer;
     } else {
         // Fallback to malloc for long lines
-        output = (char *)heap_caps_malloc(needed + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        output = (char *)heap_caps_malloc((size_t)needed + 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (!output) {
-            output = (char *)heap_caps_malloc(needed + 1, MALLOC_CAP_SPIRAM);
+            output = (char *)heap_caps_malloc((size_t)needed + 1, MALLOC_CAP_SPIRAM);
         }
 
         if (output) {
             va_copy(args_copy, args);
-            vsnprintf(output, needed + 1, format, args_copy);
+            vsnprintf(output, (size_t)needed + 1, format, args_copy);
             va_end(args_copy);
         }
     }
@@ -296,8 +305,7 @@ size_t log_buffer_read_absolute(uint64_t *abs_pos, char *dest, size_t max_len)
         size_t newline_idx = 0;
         for (size_t i = 0; i < to_read; i++) {
             if (s_buffer[(req_pos + i) % LOG_BUFFER_SIZE] == '\n') {
-                newline_idx = i + 1; // inclusive of newline
-                break;
+                newline_idx = i + 1; // last complete line in the chunk
             }
         }
         if (newline_idx > 0) {

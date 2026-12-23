@@ -1,4 +1,6 @@
 #include <string.h>
+#include <stdatomic.h>
+#include <limits.h>
 #include <unistd.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -16,7 +18,7 @@
 static const char *TAG = "websocket_api";
 static GlobalState *GLOBAL_STATE = NULL;
 
-static int prebuffer_len = 256;
+static _Atomic int prebuffer_len = 256;
 
 /**
  * @brief Builds the JSON update message and broadcasts it.
@@ -32,27 +34,24 @@ static cJSON* process_and_send_update(cJSON *last_state, int fd)
 
     cJSON *diff = cJSON_GetDiff(last_state, current_full);
     
-    // If no changes found, nothing to send
     if (diff == NULL) {
-        if (fd != -1) {
-             // For specific client connection, we MUST send something.
-             // If Diff against null, it will be the full house. 
-             // If last_state was null, diff won't be null.
-        } else {
+        // NULL also signals allocation failure. Do not publish a new
+        // baseline unless it is genuinely identical to the old one.
+        if (last_state && cJSON_Compare(last_state, current_full, true))
             return current_full;
-        }
+        cJSON_Delete(current_full);
+        return last_state;
     }
 
+    bool queued = true;
     if (diff) {
         cJSON *msg = cJSON_CreateObject();
-        if (msg) {
-            cJSON_AddStringToObject(msg, "event", "update");
-            cJSON_AddItemToObject(msg, "data", diff);
-
-            const char * json_str = cJSON_PrintBuffered(msg, prebuffer_len, false);
+        if (msg && cJSON_AddStringToObject(msg, "event", "update") &&
+            cJSON_AddItemToObject(msg, "data", diff)) {
+            char *json_str = cJSON_PrintBuffered(msg, atomic_load(&prebuffer_len), false);
             if (json_str != NULL) {
                 int len = strlen(json_str);
-                if (len > prebuffer_len) prebuffer_len = len * 1.2;
+                if (len > atomic_load(&prebuffer_len) && len < INT_MAX / 2) atomic_store(&prebuffer_len, len + len / 5);
 
                 httpd_ws_frame_t ws_pkt;
                 memset(&ws_pkt, 0, sizeof(httpd_ws_frame_t));
@@ -61,18 +60,24 @@ static cJSON* process_and_send_update(cJSON *last_state, int fd)
                 ws_pkt.type = HTTPD_WS_TYPE_TEXT;
 
                 if (fd == -1) {
-                    websocket_broadcast(WS_TYPE_API, &ws_pkt);
+                    queued = websocket_broadcast(WS_TYPE_API, &ws_pkt);
                 } else {
                     websocket_send_to_client(fd, &ws_pkt);
                 }
-                free((void *)json_str);
-            }
+                cJSON_free(json_str);
+            } else queued = false;
             cJSON_Delete(msg);
         } else {
+            cJSON_Delete(msg);
             cJSON_Delete(diff);
+            queued = false;
         }
     }
 
+    if (!queued && fd == -1) {
+        cJSON_Delete(current_full);
+        return last_state;
+    }
     return current_full;
 }
 
@@ -99,7 +104,8 @@ void websocket_api_task(void *pvParameters)
     }
 
     // Initialize the baseline state
-    cJSON *last_full_json = system_api_get_full_json(GLOBAL_STATE);
+    cJSON *last_full_json = NULL;
+    uint32_t last_epoch = websocket_get_client_epoch(WS_TYPE_API);
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(WEBSOCKET_API_RATE_LIMIT_MS));
@@ -113,11 +119,14 @@ void websocket_api_task(void *pvParameters)
             continue;
         }
 
-        // We have clients. If we were hibernating, initialize the baseline now
-        if (last_full_json == NULL) {
-            last_full_json = system_api_get_full_json(GLOBAL_STATE);
+        // A membership change can occur after a producer computed its diff.
+        // Resynchronize all clients from a full snapshot on the next tick.
+        const uint32_t epoch = websocket_get_client_epoch(WS_TYPE_API);
+        if (epoch != last_epoch) {
+            cJSON_Delete(last_full_json);
+            last_full_json = NULL;
+            last_epoch = epoch;
         }
-
         // Process diff and rotate state
         cJSON *new_full_json = process_and_send_update(last_full_json, -1);
         

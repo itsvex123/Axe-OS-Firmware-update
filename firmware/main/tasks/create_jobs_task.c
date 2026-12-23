@@ -113,6 +113,7 @@ void create_jobs_task(void *pvParameters)
             ASIC_set_version_mask(GLOBAL_STATE, mask); applied_mask = mask; have_mask = true;
             GLOBAL_STATE->new_stratum_version_rolling_msg = false;
         }
+        timeout_ms = ASIC_get_asic_job_frequency_for_mask_ms(GLOBAL_STATE, mask);
         if (exhausted) continue;
         unsigned width = 0; bool sent = false;
         if (current->kind == WORK_V1) {

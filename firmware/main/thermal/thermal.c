@@ -98,7 +98,10 @@ uint16_t Thermal_get_fan2_speed(DeviceConfig * DEVICE_CONFIG)
 
 float Thermal_get_chip_temp(GlobalState * GLOBAL_STATE)
 {
-    if (!GLOBAL_STATE->ASIC_initalized) {
+    // The EMC2101 local sensor remains powered with the ASIC held in reset.
+    // External ASIC thermal diode and other channels remain unavailable.
+    if (!GLOBAL_STATE->ASIC_initalized &&
+        !(GLOBAL_STATE->DEVICE_CONFIG.EMC2101 && GLOBAL_STATE->DEVICE_CONFIG.emc_internal_temp)) {
         return -1;
     }
 

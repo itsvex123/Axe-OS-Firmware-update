@@ -8,6 +8,8 @@ root = Path(__file__).resolve().parents[2]
 src = (root / "main/tasks/protocol_coordinator.c").read_text()
 qualify = src[src.index("static bool qualify_pool("):src.index("// Switch from primary to fallback pool.")]
 heartbeat = src[src.index("static void switch_to_primary("):src.index("// Number of consecutive pool failures")]
+intervals = "\n".join(line for line in src.splitlines() if line.startswith(("#define HEARTBEAT_INTERVAL_MS", "#define INITIAL_HEARTBEAT_DELAY_MS", "#define RECOVERY_PROBE_INTERVAL_MS", "#define INITIAL_RECOVERY_PROBE_MS")))
+probe_delay = src[src.index("unsigned ms = paused ?"):src.index("            next_probe_us = now +")]
 prefix = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -73,9 +75,14 @@ static void queue_clear(int *q) {assert(q==&state->stratum_queue);clears++;}
 static void reset_share_stats(GlobalState *gs) {assert(gs==state);resets++;}
 static bool wifi_is_connected(void) {return wifi;}
 '''
+schedule = intervals + "\nstatic unsigned probe_ms(bool paused, bool recovery_initial_delay, bool heartbeat_initial_delay) { " + probe_delay + " return ms; }\n"
 main = r'''
 int main(void)
 {
+    assert(probe_ms(true,true,false)==3000);
+    assert(probe_ms(true,false,false)==30000);
+    assert(probe_ms(false,false,true)==10000);
+    assert(probe_ms(false,false,false)==60000);
     for(unsigned mode=0;mode<9;mode++) {
         GlobalState g={0};
         state=&g;
@@ -105,7 +112,7 @@ int main(void)
 '''
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "coordinator.c"
-    path.write_text(prefix + qualify + heartbeat + main)
+    path.write_text(prefix + qualify + heartbeat + schedule + main)
     for opt in ["-O0", "-O2"]:
         out = Path(tmp) / "coordinator"
         subprocess.run(["gcc", opt, "-std=gnu11", "-Wall", "-Wextra", "-Werror",

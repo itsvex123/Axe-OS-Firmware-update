@@ -11,6 +11,7 @@
 #include "global_state.h"
 #include "nvs_config.h"
 #include "connect.h"
+#include "efficiency_window.h"
 
 #define DEFAULT_POLL_RATE 1000
 
@@ -24,34 +25,25 @@ static const uint16_t maxDataCount = MAX_STATISTICS_COUNT;
 
 void createStatisticsBuffer()
 {
+    pthread_mutex_lock(&statisticsDataLock);
     if (NULL == statisticsBuffer) {
-        pthread_mutex_lock(&statisticsDataLock);
-
+        statisticsBuffer = (StatisticsDataPtr)heap_caps_malloc(sizeof(struct StatisticsData) * maxDataCount, MALLOC_CAP_SPIRAM);
         if (NULL == statisticsBuffer) {
-            statisticsBuffer = (StatisticsDataPtr)heap_caps_malloc(sizeof(struct StatisticsData) * maxDataCount, MALLOC_CAP_SPIRAM);
-            if (NULL == statisticsBuffer) {
-                ESP_LOGW(TAG, "Not enough memory for the statistics data buffer!");
-            }
+            ESP_LOGW(TAG, "Not enough memory for the statistics data buffer!");
         }
-
-        pthread_mutex_unlock(&statisticsDataLock);
     }
+    pthread_mutex_unlock(&statisticsDataLock);
 }
 
 void removeStatisticsBuffer()
 {
+    pthread_mutex_lock(&statisticsDataLock);
     if (NULL != statisticsBuffer) {
-        pthread_mutex_lock(&statisticsDataLock);
-
-        if (NULL != statisticsBuffer) {
-            heap_caps_free(statisticsBuffer);
-
-            statisticsBuffer = NULL;
-            statisticsDataSize = 0;
-        }
-
-        pthread_mutex_unlock(&statisticsDataLock);
+        heap_caps_free(statisticsBuffer);
+        statisticsBuffer = NULL;
+        statisticsDataSize = 0;
     }
+    pthread_mutex_unlock(&statisticsDataLock);
 }
 
 bool addStatisticData(StatisticsDataPtr data, uint16_t statsFrequency)
@@ -131,7 +123,7 @@ bool getStatisticData(uint16_t index, StatisticsDataPtr dataOut)
 {
     bool result = false;
 
-    if ((NULL == statisticsBuffer) || (NULL == dataOut) || (maxDataCount <= index)) {
+    if ((NULL == dataOut) || (maxDataCount <= index)) {
         return result;
     }
 
@@ -156,6 +148,7 @@ void statistics_task(void * pvParameters)
     PowerManagementModule * power_management = &GLOBAL_STATE->POWER_MANAGEMENT_MODULE;
     struct StatisticsData statsData = {};
     uint64_t last_health_ms = 0;
+    efficiency_window efficiency = {0};
 
     TickType_t taskWakeTime = xTaskGetTickCount();
 
@@ -196,25 +189,40 @@ void statistics_task(void * pvParameters)
             removeStatisticsBuffer();
         }
 
-        // Read existing live counters even with history disabled. BM1370 monitor emits NaN for unpaired
-        // counters. Never turn a missing sample into a zero-error claim.
-        if (currentTime - last_health_ms >= 120000 &&
-            GLOBAL_STATE->DEVICE_CONFIG.family.asic_count == 1 &&
+        // Aggregate existing live measurements without requiring chart history,
+        // a host tool, heap allocation or any changes to tuning.
+        if (GLOBAL_STATE->DEVICE_CONFIG.family.asic_count == 1 &&
             GLOBAL_STATE->DEVICE_CONFIG.family.asic.id == BM1370) {
-            last_health_ms = currentTime;
             const bool active = GLOBAL_STATE->ASIC_initalized &&
                 !GLOBAL_STATE->SELF_TEST_MODULE.is_active && !sys_module->mining_paused &&
                 !sys_module->hardware_fault && !sys_module->overheat_mode &&
                 !sys_module->pools_unavailable;
             const bool usable = active && isfinite(sys_module->current_hashrate) && sys_module->current_hashrate > 0 &&
                 isfinite(sys_module->error_percentage) && sys_module->error_percentage >= 0 &&
-                sys_module->error_percentage <= 100;
-            ESP_LOGI(TAG, "BM1370 sample active=%d usable=%d GH/s=%.2f HW_pct=%.3f "
-                     "board_W=%.2f ASIC_C=%.1f VR_C=%.1f PLL_MHz=%.2f mV=%d fan_rpm=%u",
-                     active, usable, sys_module->current_hashrate, sys_module->error_percentage,
-                     power_management->power, power_management->chip_temp_avg, power_management->vr_temp,
-                     power_management->actual_frequency, (int)power_management->core_voltage,
-                     (unsigned)power_management->fan_rpm);
+                sys_module->error_percentage < 100;
+            efficiency_sample(&efficiency, currentTime, usable,
+                sys_module->current_hashrate, sys_module->error_percentage,
+                power_management->power, power_management->actual_frequency,
+                nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE));
+            if (currentTime - last_health_ms >= 120000) {
+                double valid_ghs, board_j_per_th;
+                const uint64_t elapsed = currentTime - last_health_ms;
+                last_health_ms = currentTime;
+                ESP_LOGI(TAG, "BM1370 sample active=%d usable=%d GH/s=%.2f HW_pct=%.3f "
+                         "board_W=%.2f ASIC_C=%.1f VR_C=%.1f PLL_MHz=%.2f mV=%d fan_rpm=%u",
+                         active, usable, sys_module->current_hashrate, sys_module->error_percentage,
+                         power_management->power, power_management->chip_temp_avg, power_management->vr_temp,
+                         power_management->actual_frequency, (int)power_management->core_voltage,
+                         (unsigned)power_management->fan_rpm);
+                if (efficiency_result(&efficiency, elapsed, &valid_ghs, &board_j_per_th)) {
+                    ESP_LOGI(TAG, "BM1370 efficiency estimate valid_GH/s=%.2f board_J/TH=%.2f coverage_ms=%llu/%llu",
+                        valid_ghs, board_j_per_th, (unsigned long long)efficiency.covered_ms,
+                        (unsigned long long)elapsed);
+                } else {
+                    ESP_LOGI(TAG, "BM1370 efficiency estimate unavailable (insufficient matched samples)");
+                }
+                efficiency = (efficiency_window){0};
+            }
         }
 
         vTaskDelayUntil(&taskWakeTime, DEFAULT_POLL_RATE / portTICK_PERIOD_MS); // taskWakeTime is automatically updated

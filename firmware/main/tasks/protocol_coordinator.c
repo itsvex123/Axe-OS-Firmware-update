@@ -44,6 +44,7 @@ typedef enum {
 #define INITIAL_HEARTBEAT_DELAY_MS 10000
 // While paused (all pools unreachable), probe again on this cadence.
 #define RECOVERY_PROBE_INTERVAL_MS 30000
+#define INITIAL_RECOVERY_PROBE_MS 3000
 
 static const char *TAG = "protocol_coordinator";
 
@@ -526,6 +527,7 @@ void protocol_coordinator_task(void *pvParameters)
     // Heartbeat initial delay state — give fallback connection time to establish
     // before probing primary pool
     bool heartbeat_initial_delay = false;
+    bool recovery_initial_delay = false;
     int64_t next_probe_us = 0;
 
     // Main non-blocking event loop
@@ -535,13 +537,14 @@ void protocol_coordinator_task(void *pvParameters)
         bool timed = paused || s_heartbeat_enabled;
         int64_t now = esp_timer_get_time();
         if (timed && !next_probe_us) {
-            unsigned ms = paused ? RECOVERY_PROBE_INTERVAL_MS :
+            unsigned ms = paused ? (recovery_initial_delay ? INITIAL_RECOVERY_PROBE_MS : RECOVERY_PROBE_INTERVAL_MS) :
                 (heartbeat_initial_delay ? INITIAL_HEARTBEAT_DELAY_MS : HEARTBEAT_INTERVAL_MS);
             next_probe_us = now + (int64_t)ms * 1000;
         }
         if (timed && now >= next_probe_us) {
             next_probe_us = 0;
             heartbeat_initial_delay = false;
+            recovery_initial_delay = false;
             if (paused) try_resume_from_paused(gs);
             else do_heartbeat_probe(gs);
             continue;
@@ -558,6 +561,9 @@ void protocol_coordinator_task(void *pvParameters)
             (paused && evt == COORD_EVENT_IP_READY)) {
             next_probe_us = 0;
             heartbeat_initial_delay = s_heartbeat_enabled && !was_heartbeat_enabled;
+            // Only the first paused retry is early. Continuous outages keep
+            // the 30-second budget, including after opportunistic IP probes.
+            recovery_initial_delay = !paused && s_state == COORD_STATE_PAUSED;
         }
 
     }

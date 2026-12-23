@@ -249,6 +249,7 @@ void hashrate_monitor_task(void *pvParameters)
         sample.total_ghs = SYSTEM_MODULE->current_hashrate;
         if (sample.eligible) {
             pthread_mutex_lock(&HASHRATE_MONITOR_MODULE->lock);
+            sample.total_time_us = HASHRATE_MONITOR_MODULE->total_measurement[0].time_us;
             for (unsigned i = 0; i < 4; i++) {
                 sample.domain_ghs[i] = HASHRATE_MONITOR_MODULE->domain_measurements[0][i].hashrate;
                 sample.domain_time_us[i] = HASHRATE_MONITOR_MODULE->domain_measurements[0][i].time_us;
@@ -257,8 +258,8 @@ void hashrate_monitor_task(void *pvParameters)
         }
         mining_health_status status = mining_health_update(&health, &sample, esp_timer_get_time());
         if (status != previous_health) {
-            if (status == HEALTH_SILENT_DOMAIN || status == HEALTH_NO_HASHING) {
-                ESP_LOGW(TAG, "HEALTH: persistent inactive domain mask=0x%02x, %.1f/%.1f GH/s; inspect cooling/power. Diagnostic only, no automatic restart.",
+            if (status == HEALTH_SILENT_DOMAIN || status == HEALTH_NO_HASHING || status == HEALTH_WEAK_DOMAIN) {
+                ESP_LOGW(TAG, "HEALTH: persistent weak/inactive domain mask=0x%02x, %.1f/%.1f GH/s; inspect cooling/power. Diagnostic only, no automatic restart.",
                          health.suspect_mask, sample.total_ghs, sample.expected_ghs);
             } else if (status == HEALTH_STALE) {
                 ESP_LOGW(TAG, "HEALTH: stale/invalid ASIC telemetry; cannot diagnose domain health");

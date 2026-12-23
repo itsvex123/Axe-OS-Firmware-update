@@ -26,4 +26,18 @@ static inline bool stratum_work_gate_qualify(stratum_work_gate_t *gate)
     return true; // Notify the coordinator only once per working session.
 }
 
+// A single immediate reconnect is allowed only after usable work, when
+// Wi-Fi is still up. Short-lived flapping connections cannot skip backoff
+// repeatedly. Keep the original retry budget and fresh connection generation.
+static inline bool stratum_fast_retry(bool qualified, unsigned failures,
+                                      bool connected, int64_t now_us,
+                                      int64_t *next_fast_us)
+{
+    if (!qualified || failures != 1 || !connected || now_us < 0 ||
+        now_us < *next_fast_us || now_us > INT64_MAX - INT64_C(60000000))
+        return false;
+    *next_fast_us = now_us + INT64_C(60000000);
+    return true;
+}
+
 #endif

@@ -198,11 +198,15 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             continue;
         }
 
+        // Only valid samples justify writing reduced recovery settings to NVS.
+        // Missing/corrupt readings are handled by the fault latch above.
         bool asic_overheat =
-            power_management->chip_temp_avg > THROTTLE_TEMP
-            || power_management->chip_temp2_avg > THROTTLE_TEMP;
+            (sensor_temperature_valid(power_management->chip_temp_avg) && power_management->chip_temp_avg > THROTTLE_TEMP)
+            || (sensor_temperature_valid(power_management->chip_temp2_avg) && power_management->chip_temp2_avg > THROTTLE_TEMP);
+        bool vr_overheat = sensor_temperature_valid(power_management->vr_temp) &&
+                           power_management->vr_temp > TPS546_THROTTLE_TEMP;
 
-        if ((power_management->vr_temp > TPS546_THROTTLE_TEMP || asic_overheat) && (power_management->frequency_value > 50 || power_management->voltage > 1000)) {
+        if ((vr_overheat || asic_overheat) && (power_management->frequency_value > 50 || power_management->voltage > 1000)) {
             if (power_management->chip_temp2_avg > 0) {
                 ESP_LOGE(TAG, "OVERHEAT! VR: %fC ASIC1: %fC ASIC2: %fC", power_management->vr_temp, power_management->chip_temp_avg, power_management->chip_temp2_avg);
             } else {
@@ -220,34 +224,42 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             // Note: ASIC temperature readings are invalid when ASIC is powered down (returns -1)
             // For 600-series boards that use ASIC thermal diode, we rely on VR temp and fixed cooling time
             // For boards with EMC internal temp sensor, readings remain valid
-            bool asic_temp_valid = GLOBAL_STATE->DEVICE_CONFIG.emc_internal_temp;
-            int cooling_cycles = 0;
-            const int MIN_COOLING_CYCLES = 6; // Minimum 30 seconds cooling
-            
-            while (cooling_cycles < MIN_COOLING_CYCLES || power_management->vr_temp > TPS546_THROTTLE_TEMP - 10) {
-                vTaskDelay(5000 / portTICK_PERIOD_MS); // Wait 5 seconds
-                cooling_cycles++;
-                
+            bool asic_temp_valid = GLOBAL_STATE->DEVICE_CONFIG.emc_internal_temp &&
+                                   GLOBAL_STATE->DEVICE_CONFIG.EMC2101;
+            unsigned cooling_cycles = 0, invalid_cycles = 0;
+            const unsigned MIN_COOLING_CYCLES = 6; // Six consecutive 5-second cool samples
+            const bool vr_required = GLOBAL_STATE->DEVICE_CONFIG.TPS546;
+
+            while (cooling_cycles < MIN_COOLING_CYCLES && !sys_module->hardware_fault) {
+                vTaskDelay(5000 / portTICK_PERIOD_MS);
                 power_management->vr_temp = Power_get_vreg_temp(GLOBAL_STATE);
-                
-                // Only check ASIC temps if they're valid (not using ASIC thermal diode)
                 if (asic_temp_valid) {
                     power_management->chip_temp_avg = Thermal_get_chip_temp(GLOBAL_STATE);
                     power_management->chip_temp2_avg = Thermal_get_chip_temp2(GLOBAL_STATE);
-                    ESP_LOGW(TAG, "Safe mode active (cycle %d) - VR: %.1f°C ASIC1: %.1f°C ASIC2: %.1f°C",
-                             cooling_cycles, power_management->vr_temp, power_management->chip_temp_avg, power_management->chip_temp2_avg);
-                    
-                    // Continue if ASIC temps still too high
-                    if (power_management->chip_temp_avg >  SAFE_TEMP || power_management->chip_temp2_avg > SAFE_TEMP) {
-                        cooling_cycles = 0; // Reset cycle count if still hot
-                    }
-                } else {
-                    // For boards using ASIC thermal diode (600 series), rely on VR temp and time
-                    ESP_LOGW(TAG, "Safe mode active (cycle %d/%d) - VR: %.1f°C (ASIC temps unavailable while powered down)",
-                             cooling_cycles, MIN_COOLING_CYCLES, power_management->vr_temp);
                 }
+                bool sample_valid = thermal_cooling_sample_valid(vr_required, power_management->vr_temp,
+                                                                  asic_temp_valid, power_management->chip_temp_avg);
+                if (!sample_valid) {
+                    if (++invalid_cycles >= 2) power_latch_fault(GLOBAL_STATE, "Cooling temperature sensor unavailable");
+                } else {
+                    invalid_cycles = 0;
+                }
+                bool cool = thermal_cooling_sample_safe(vr_required, power_management->vr_temp,
+                                                         asic_temp_valid, power_management->chip_temp_avg,
+                                                         TPS546_THROTTLE_TEMP - 10, SAFE_TEMP);
+                // Preserve the secondary-temperature interlock if that channel
+                // is independently available with the ASIC powered off.
+                if (asic_temp_valid && sensor_temperature_valid(power_management->chip_temp2_avg) &&
+                    power_management->chip_temp2_avg > SAFE_TEMP) cool = false;
+                cooling_cycles = cool ? cooling_cycles + 1 : 0;
+                ESP_LOGW(TAG, "Safe mode (cool samples %u/%u) - VR: %.1f°C", cooling_cycles,
+                         MIN_COOLING_CYCLES, power_management->vr_temp);
             }
-            ESP_LOGI(TAG, "Temperature normalized after %d cooling cycles. Reinitializing ASIC...", cooling_cycles);
+            if (sys_module->hardware_fault) {
+                is_paused = true;
+                continue;
+            }
+            ESP_LOGI(TAG, "Temperature normalized after %u cooling cycles. Reinitializing ASIC...", cooling_cycles);
             
             float reduced_asic_frequency;
             uint16_t reduced_voltage;
