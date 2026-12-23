@@ -1,6 +1,6 @@
 # Gamma 601 Audit 10 · v2.15.4-vex-mod-dual-audit10
 
-Audit 10 source candidate. Until the validation workflow has published Audit 10 evidence and a matching checksum, the root OTA remains Audit 9. Do not install that file as Audit 10.
+Audit 10 OTA published after build, host regression and QEMU validation. See audit10/verification and ESP-MINER-SHA256.txt.
 
 [Verified Audit 9 rollback](https://github.com/itsvex123/Axe-OS-Firmware-update/raw/1f35529b06e7420dae18dc523abe393dcd58ecdc/esp-miner.bin).
 
