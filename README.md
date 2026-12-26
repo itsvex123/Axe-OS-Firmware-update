@@ -1,15 +1,15 @@
-# Gamma 601 Audit 11 · v2.15.4-vex-mod-dual-audit11
+# Gamma 601 Audit 11 · v2.15.4-vex-mod-dual-audit11.1
 
-Audit 11 OTA published after build, browser and host regressions, trust-store verification and QEMU validation. See audit11/verification and ESP-MINER-SHA256.txt.
+Audit 11.1 source candidate. The root OTA remains the previous verified Audit 11 until this workflow publishes verified evidence.
 
 [Verified Audit 10 rollback](https://github.com/itsvex123/Axe-OS-Firmware-update/raw/7345d66a93399a6e5ba32ae2721d2205206e7671/esp-miner.bin).
 
-The Mac comparison tool remains removed. The branch targets the Gamma 601 BM1370. No increased clock, voltage, thermal limits or automatic tuning are part of this release. Physical performance requires matched real-device measurements; host benchmarks and simulated ACKs do not prove device or pool latency. Keep the miner on a trusted LAN. For OTA uploads and firmware activation, briefly press the physical BOOT button, then act within 120 seconds.
+The Mac comparison tool remains removed. The branch targets the Gamma 601 BM1370. No increased clock, voltage, thermal limits or automatic tuning are part of this release. Physical performance requires matched real-device measurements; host benchmarks and simulated ACKs do not prove device or pool latency. Keep the miner on a trusted LAN. Normal AxeOS firmware and custom frontend uploads and boot partition selection require no physical button. Local-network restrictions, firmware image validation, AP-mode restrictions and failure handling remain. The original Audit 11 firmware, if already installed, requires its existing unlock once to install this correction.
 
 ## Candidate objectives
 
 - Fail-closed safety initialization, checked regulator protection programming and validated/configuration recovery.
-- Bounded captive setup DNS and HTTP parsing, LAN peer validation, physical update confirmation and safer credential staging.
+- Bounded captive setup DNS and HTTP parsing, LAN peer validation, normal AxeOS update controls and safer credential staging.
 - Reset-aware ASIC work and mask handling; preserve unique search space, fresh work and the qualified candidate lane.
 - Reduce log-ring scan overhead and improve coherent, freshness-aware telemetry; do not report stale hashrate or estimated board power as independently measured wall efficiency.
 - Trustworthy AxeOS polling, reconnects, device targeting, pool operations, TLS and update status. Preserve the holiday snow effect with reduced-motion and tab lifecycle support.

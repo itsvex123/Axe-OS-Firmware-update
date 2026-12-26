@@ -5,9 +5,11 @@ import { ModalComponent } from '../modal/modal.component';
 import { CheckboxComponent } from '../checkbox/checkbox.component';
 import { FormsModule } from '@angular/forms';
 import { ProgressbarComponent } from '../progressbar/progressbar.component';
-import { provideHttpClient, HttpErrorResponse } from '@angular/common/http';
+import { provideHttpClient, HttpErrorResponse, HttpResponse } from '@angular/common/http';
 import { provideToastr } from 'ngx-toastr';
 import { getHttpErrorMessage } from 'src/app/utils/error-handler';
+import { SystemApiService } from 'src/app/services/system.service';
+import { of, throwError } from 'rxjs';
 
 describe('UpdateComponent', () => {
   let component: UpdateComponent;
@@ -26,6 +28,47 @@ describe('UpdateComponent', () => {
 
   it('should create', () => {
     expect(component).toBeTruthy();
+  });
+
+  it('uploads a valid firmware file directly from the update page', () => {
+    const api = TestBed.inject(SystemApiService);
+    const upload = spyOn(api, 'performOTAUpdate').and.returnValue(of(new HttpResponse({ body: 'OK' })));
+    const file = new File([new Uint8Array(64)], 'esp-miner.bin');
+    const input = fixture.nativeElement.querySelector('input[accept=".bin"]') as HTMLInputElement;
+    const selection = new DataTransfer();
+    selection.items.add(file);
+    input.files = selection.files;
+    input.dispatchEvent(new Event('change'));
+    expect(upload).toHaveBeenCalledOnceWith(file);
+    expect(component.updateStatus).toBe('success');
+    expect(fixture.nativeElement.textContent).not.toContain('Press BOOT');
+  });
+
+  it('uploads custom web UI without physical confirmation', () => {
+    const api = TestBed.inject(SystemApiService);
+    const upload = spyOn(api, 'performWWWOTAUpdate').and.returnValue(of(new HttpResponse({ body: 'OK' })));
+    const file = new File([new Uint8Array(64)], 'www.bin');
+    component.otaWWWUpdate(file);
+    expect(upload).toHaveBeenCalledOnceWith(file);
+    expect(component.updateStatus).toBe('success');
+  });
+
+  it('shows server rejection rather than a removed unlock instruction', () => {
+    const api = TestBed.inject(SystemApiService);
+    spyOn(api, 'performOTAUpdate').and.returnValue(throwError(() =>
+      new HttpErrorResponse({ status: 403, error: { message: 'Access denied' } })));
+    component.otaUpdate(new File([new Uint8Array(64)], 'esp-miner.bin'));
+    expect(component.updateStatus).toBe('error');
+    expect(component.updateMessage).toBe('Access denied');
+  });
+
+  it('keeps only the ordinary confirmation for partition selection', () => {
+    const confirm = spyOn(window, 'confirm').and.returnValue(true);
+    const switchPartition = spyOn(TestBed.inject(SystemApiService), 'switchBootPartition')
+      .and.returnValue(of({ message: 'OK' }));
+    component.switchPartition('ota_0');
+    expect(confirm).toHaveBeenCalledOnceWith('Set ota_0 as the next boot partition? The device will restart to apply this change.');
+    expect(switchPartition).toHaveBeenCalledOnceWith('ota_0');
   });
 
   describe('getHttpErrorMessage', () => {

@@ -40,7 +40,6 @@
 #include "mdns.h"
 #include "http_server.h"
 #include "http_validation.h"
-#include "input.h"
 #include "embedded_web_ui.h"
 #include "websocket.h"
 #include "websocket_log.h"
@@ -1300,11 +1299,6 @@ static esp_err_t POST_system_boot(httpd_req_t *req)
     if (is_network_allowed(req) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
     }
-    if (!input_ota_unlocked()) {
-        HTTP_send_json_error(req,"403 Forbidden","Press BOOT briefly, then retry within 120 seconds.");
-        return ESP_FAIL;
-    }
-
 
     // Set CORS headers
     if (set_cors_headers(req) != ESP_OK) {
@@ -1520,11 +1514,6 @@ esp_err_t POST_WWW_update(httpd_req_t * req)
     if (is_network_allowed(req) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
     }
-    if (!input_ota_unlocked()) {
-        HTTP_send_json_error(req,"403 Forbidden","Press BOOT briefly, then retry within 120 seconds.");
-        return ESP_FAIL;
-    }
-
 
     wifi_mode_t mode;
     if (esp_wifi_get_mode(&mode) != ESP_OK) {
@@ -1614,11 +1603,6 @@ esp_err_t POST_OTA_update(httpd_req_t * req)
     if (is_network_allowed(req) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
     }
-    if (!input_ota_unlocked()) {
-        HTTP_send_json_error(req,"403 Forbidden","Press BOOT briefly, then retry within 120 seconds.");
-        return ESP_FAIL;
-    }
-
 
     wifi_mode_t mode;
     if (esp_wifi_get_mode(&mode) != ESP_OK) {

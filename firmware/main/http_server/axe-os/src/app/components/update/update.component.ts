@@ -124,12 +124,12 @@ export class UpdateComponent implements OnDestroy {
           else if (event instanceof HttpErrorResponse)
           {
             this.updateStatus = 'error';
-            this.updateMessage = this.updateError(event);
+            this.updateMessage = getHttpErrorMessage(event);
           }
         },
         error: (err) => {
           this.updateStatus = 'error';
-          this.updateMessage = this.updateError(err);
+          this.updateMessage = getHttpErrorMessage(err);
         },
         complete: () => {
           this.firmwareUpdateProgress = 0;
@@ -171,12 +171,12 @@ export class UpdateComponent implements OnDestroy {
           else if (event instanceof HttpErrorResponse)
           {
             this.updateStatus = 'error';
-            this.updateMessage = this.updateError(event);
+            this.updateMessage = getHttpErrorMessage(event);
           }
         },
         error: (err) => {
           this.updateStatus = 'error';
-          this.updateMessage = this.updateError(err);
+          this.updateMessage = getHttpErrorMessage(err);
         },
         complete: () => {
           this.websiteUpdateProgress = 0;
@@ -223,18 +223,14 @@ export class UpdateComponent implements OnDestroy {
     this.localStorageService.setBool(IGNORE_RELEASE_CHECK_WARNING, true);
   }
 
-  private updateError(err: HttpErrorResponse): string {
-    return err.status === 403 ? 'Update locked. Press BOOT briefly, then retry within 120 seconds.' : getHttpErrorMessage(err);
-  }
-
   public switchPartition(label: string): void {
-    if (confirm(`Set ${label} as the next boot partition? Press BOOT briefly first; activation must be requested within 120 seconds. The device will restart to apply this change.`)) {
+    if (confirm(`Set ${label} as the next boot partition? The device will restart to apply this change.`)) {
       this.systemService.switchBootPartition(label).subscribe({
         next: (resp) => {
           this.toastrService.success(resp.message);
         },
         error: (err) => {
-          this.toastrService.error(err.status === 403 ? this.updateError(err) : (err.error?.message || err.message || 'Failed to switch partition'));
+          this.toastrService.error(getHttpErrorMessage(err));
         }
       });
     }
