@@ -36,18 +36,18 @@
       "size": 1525
     },
     "/index.html": {
-      "decoded_sha256": "0794ae0fa5a9447faaa521936c18a10008ef458d1d1491b86f569ed52a51d95b",
+      "decoded_sha256": "d68d51a51d5e52f07fa7c9c4e82ac283723c14c4cf3f6d03cc007603e5890487",
       "file": "index.html.gz",
       "gzip": true,
-      "sha256": "f433d53b69038421b1593ff49f564f3b51df3091358a50507ce567ae97528bc9",
-      "size": 366
+      "sha256": "e274dc131727d77be2ac498492987c8378b25e6e2076e8ab5dbdac79af4ddfce",
+      "size": 367
     },
-    "/main-P6XZ7R5Z.js": {
-      "decoded_sha256": "f99af3cd810aaded57a59b308e65c0ab802a6c878ad8fdf2be7c1b8ad1cbcefb",
-      "file": "main-P6XZ7R5Z.js.gz",
+    "/main-EDVIXB3O.js": {
+      "decoded_sha256": "4404eb9f77a402d8c3cee68c632f545b401819d904bed921d4ec1e61f05e0ae8",
+      "file": "main-EDVIXB3O.js.gz",
       "gzip": true,
-      "sha256": "07a205a61fae17bd01f6869a09f218b3a89e0a0f80cf05cbde953ad558f27676",
-      "size": 323315
+      "sha256": "884b8bf1b8ddd4f30e6b3627549a19e89dc3f2504b2f28721c406b83432cfc7e",
+      "size": 323123
     },
     "/polyfills-OORPYLQ5.js": {
       "decoded_sha256": "25e9347cf5055db1a47a87b499484ef10ee28024974704b2c8d4fc88467ca6ce",
@@ -76,7 +76,7 @@
     "/assets/fonts/Nippo-Regular.woff2",
     "/assets/fonts/primeicons.woff2",
     "/favicon.ico",
-    "/main-P6XZ7R5Z.js",
+    "/main-EDVIXB3O.js",
     "/polyfills-OORPYLQ5.js",
     "/styles-RP24FAUA.css"
   ]

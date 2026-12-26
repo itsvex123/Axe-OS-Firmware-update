@@ -6,13 +6,13 @@ PASS BM1370 UART: both valid frames survive CRC errors, all byte offsets and spl
 PASS: complete/short writes, timeout, write error, deadline, truncation, invalid arguments, concurrent frame serialization
 PASS: overdue/zero polling, queued work, fixed wakeup deadline, error unlock, full queue
 PASS: connect publish, in-flight share vs teardown, pool interrupt, repeated retire/reconnect
-HOST CONTROLLED CONTENTION: old check waited 250.125 ms; 3,000,000 nonblocking checks completed in 3.891 ms while mutex held
-PASS: 100,000 publish/retire cycles, 50,000 interrupts, 4 concurrent readers, 19879542 reader checks; inactive/wrong/retired/rollover tokens
+HOST CONTROLLED CONTENTION: old check waited 250.403 ms; 3,000,000 nonblocking checks completed in 3.761 ms while mutex held
+PASS: 100,000 publish/retire cycles, 50,000 interrupts, 4 concurrent readers, 21004089 reader checks; inactive/wrong/retired/rollover tokens
 PASS: Gamma HCN, actual PLL, mask-dependent cadence, bounded fallback
 Efficiency coverage, profile isolation, invalid data and time weighting: PASS
 PASS: health warmup, persistence, stale/invalid telemetry, pause, recovery, rotating domains, clock rollback
 websocket bounded admission, owned payload, fd generation, backpressure, send failure, input cap passed
-Host reader benchmark: 7.653 ms, bytes=244808054
+Host reader benchmark: 7.582 ms, bytes=244808054
 log ring full-chunk newline grouping, partial continuation, oversized tail and absolute cursor passed
 PASS: thermal frequency/voltage sweeps, PLL invalid/valid inputs, failed and successful ramps
 PASS: 196608 masked-counter reference cases plus full-word wrap and reported regressions
@@ -23,10 +23,10 @@ PASS fresh-work timing bounds, 100000 bursts, newest job selected, 1200000 exact
 PASS sender: priority under backpressure and before frame start, bounded queue, live BIP310 framing, no producer socket writes
 -O0 format
 PASS 10000 legacy and BIP310 submit format reference vectors, escaping, truncation, invalid inputs
-HOST ONLY ns/submit: reference p50=1349 p99=1436; specialized p50=801 p99=860; sink=66704000
+HOST ONLY ns/submit: reference p50=1321 p99=1454; specialized p50=780 p99=850; sink=66704000
 -O2 format
 PASS 10000 legacy and BIP310 submit format reference vectors, escaping, truncation, invalid inputs
-HOST ONLY ns/submit: reference p50=973 p99=1035; specialized p50=584 p99=635; sink=66704000
+HOST ONLY ns/submit: reference p50=986 p99=1047; specialized p50=583 p99=632; sink=66704000
 -O0 sv2_io
 PASS SV2 I/O: fragmented writes, deadlines, shutdown, 113 small receives without heap allocation, large-frame fallback, certificate bounds
 -O2 sv2_io

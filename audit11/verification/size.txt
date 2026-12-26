@@ -2,7 +2,7 @@ Executing action: size
 Running ninja in directory /src/build
 Executing "ninja all"...
 [1/4] cd /src/build && /opt/esp/python_env/idf6.0_py3.12_env/bin/python /opt/esp/idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app /src/build/partition_table/partition-table.bin /src/build/esp-miner.bin
-esp-miner.bin binary size 0x29c1f0 bytes. Smallest app partition is 0x400000 bytes. 0x163e10 bytes (35%) free.
+esp-miner.bin binary size 0x29c040 bytes. Smallest app partition is 0x400000 bytes. 0x163fc0 bytes (35%) free.
 [2/4] Performing build step for 'bootloader'
 [1/1] cd /src/build/bootloader && /opt/esp/python_env/idf6.0_py3.12_env/bin/python /opt/esp/idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 /src/build/bootloader/bootloader.bin
 Bootloader binary size 0x5810 bytes. 0x27f0 bytes (31%) free.
@@ -15,18 +15,18 @@ Executing "ninja size"...
 ┏━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓
 ┃ Memory Type/Section ┃ Used [bytes] ┃ Used [%] ┃ Remain [bytes] ┃ Total [bytes] ┃
 ┡━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩
-│ Flash Code          │      1453320 │          │                │               │
-│    .text            │      1453320 │          │                │               │
-│ Flash Data          │      1143456 │          │                │               │
-│    .rodata          │      1143180 │          │                │               │
+│ Flash Code          │      1453124 │          │                │               │
+│    .text            │      1453124 │          │                │               │
+│ Flash Data          │      1143216 │          │                │               │
+│    .rodata          │      1142940 │          │                │               │
 │    .appdesc         │          256 │          │                │               │
 │    .tdata           │           20 │          │                │               │
 │ External RAM        │       539812 │          │                │               │
 │    .ext_ram_noinit  │       524304 │          │                │               │
 │    .bss             │        15508 │          │                │               │
-│ DIRAM               │       175324 │     51.3 │         166436 │        341760 │
+│ DIRAM               │       175308 │     51.3 │         166452 │        341760 │
 │    .text            │        95807 │    28.03 │                │               │
-│    .bss             │        49536 │    14.49 │                │               │
+│    .bss             │        49520 │    14.49 │                │               │
 │    .data            │        27501 │     8.05 │                │               │
 │    .noinit          │         2480 │     0.73 │                │               │
 │ IRAM                │        16384 │    100.0 │              0 │         16384 │

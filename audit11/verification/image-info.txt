@@ -1,5 +1,5 @@
 esptool v5.3.0
-Image size: 2736624 bytes
+Image size: 2736192 bytes
 
 ESP32-S3 Image Header
 =====================
@@ -22,24 +22,24 @@ Segments Information
 ====================
 Segment   Length   Load addr   File offs  Memory types
 -------  -------  ----------  ----------  ------------
-      0  0x1172a0  0x3c170020  0x00000018  DROM
-      1  0x06b70  0x3fc9f700  0x001172c0  BYTE_ACCESSIBLE, MEM_INTERNAL, DRAM
-      2  0x021d8  0x40374000  0x0011de38  MEM_INTERNAL, IRAM
-      3  0x162d08  0x42000020  0x00120018  IROM
-      4  0x19468  0x403761d8  0x00282d28  MEM_INTERNAL, IRAM
-      5  0x00024  0x50000000  0x0029c198  RTC_DATA
+      0  0x1171b0  0x3c170020  0x00000018  DROM
+      1  0x06b70  0x3fc9f700  0x001171d0  BYTE_ACCESSIBLE, MEM_INTERNAL, DRAM
+      2  0x022c8  0x40374000  0x0011dd48  MEM_INTERNAL, IRAM
+      3  0x162c44  0x42000020  0x00120018  IROM
+      4  0x19378  0x403762c8  0x00282c64  MEM_INTERNAL, IRAM
+      5  0x00024  0x50000000  0x0029bfe4  RTC_DATA
 
 ESP32-S3 Image Footer
 =====================
-Checksum: 0xc0 (valid)
-Validation hash: 2dea4a42328b20d16d6b78d78f548c9d88a3f391b177e237afcde3a395869f96 (valid)
+Checksum: 0x30 (valid)
+Validation hash: f2dacf033e02dc445682aed6923c50136f835e3ec0ad9e14fae047dd47973800 (valid)
 
 Application Information
 =======================
 Project name: esp-miner
-App version: v2.15.4-vex-mod-dual-audit11
-Compile time: Dec 26 2026 02:05:32
-ELF file SHA256: aaf0d1b2408be07bfefa1fc1480e7e49d2aa15a3709483491df0cf5f55073c89
+App version: v2.15.4-vex-mod-dual-audit11.1
+Compile time: Dec 26 2026 02:34:15
+ELF file SHA256: d7ce7d66d48298c3af1d8fbd29f9f1ffe4ee94544eee15e3e8a20a55d62960b8
 ESP-IDF: v6.0.2
 Minimal eFuse block revision: 0.0
 Maximal eFuse block revision: 1.99

@@ -12,7 +12,7 @@
  
 -O0 power_transition PASS invalid settings, failed voltage/init/off/reset/clock and overheat bypass of clock ramp
  
--O0 ota PASS 15 OTA success/failure/timeout/disconnect/size/access scenarios
+-O0 ota PASS 17 OTA success/failure/timeout/disconnect/size/access scenarios; no physical unlock required even after prolonged uptime
  
 -O2 coinbase PASS coinbase: 4096 vectors per path, 32 KiB, invalid inputs, 7 crypto failure positions per path, extranonce widths 0..32
  
@@ -28,6 +28,6 @@
  
 -O2 power_transition PASS invalid settings, failed voltage/init/off/reset/clock and overheat bypass of clock ramp
  
--O2 ota PASS 15 OTA success/failure/timeout/disconnect/size/access scenarios
+-O2 ota PASS 17 OTA success/failure/timeout/disconnect/size/access scenarios; no physical unlock required even after prolonged uptime
  
 PASS: 8 focused harnesses at O0 and O2. External hardware/network boundaries are mocked.
