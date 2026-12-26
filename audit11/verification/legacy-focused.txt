@@ -1,0 +1,33 @@
+-O0 coinbase PASS coinbase: 4096 vectors per path, 32 KiB, invalid inputs, 7 crypto failure positions per path, extranonce widths 0..32
+ 
+-O0 parser PASS parser: 67 invalid mutations, allocation failures, widths/difficulty, 10000 ownership cycles
+ 
+-O0 format PASS exact legacy wire vector, quotes/backslashes/control bytes, every short capacity, null inputs, 10000 requests
+ 
+-O0 decoder PASS: candidate guard, 256 CRC-valid register frames: 6 mapped, 250 safely rejected
+ 
+-O0 tach PASS all 65536 tach periods and both read failures
+ 
+-O0 fan PASS fan initial command, failed command retry, cache commit, clamps/NaN, 10000 transitions
+ 
+-O0 power_transition PASS invalid settings, failed voltage/init/off/reset/clock and overheat bypass of clock ramp
+ 
+-O0 ota PASS 15 OTA success/failure/timeout/disconnect/size/access scenarios
+ 
+-O2 coinbase PASS coinbase: 4096 vectors per path, 32 KiB, invalid inputs, 7 crypto failure positions per path, extranonce widths 0..32
+ 
+-O2 parser PASS parser: 67 invalid mutations, allocation failures, widths/difficulty, 10000 ownership cycles
+ 
+-O2 format PASS exact legacy wire vector, quotes/backslashes/control bytes, every short capacity, null inputs, 10000 requests
+ 
+-O2 decoder PASS: candidate guard, 256 CRC-valid register frames: 6 mapped, 250 safely rejected
+ 
+-O2 tach PASS all 65536 tach periods and both read failures
+ 
+-O2 fan PASS fan initial command, failed command retry, cache commit, clamps/NaN, 10000 transitions
+ 
+-O2 power_transition PASS invalid settings, failed voltage/init/off/reset/clock and overheat bypass of clock ramp
+ 
+-O2 ota PASS 15 OTA success/failure/timeout/disconnect/size/access scenarios
+ 
+PASS: 8 focused harnesses at O0 and O2. External hardware/network boundaries are mocked.

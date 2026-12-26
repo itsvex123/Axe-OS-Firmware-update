@@ -1,0 +1,13 @@
+Rejected untrusted issuer: dv-g3b-aaa-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: dv-g3b-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: dv-g3c-aaa-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: dv-g3c-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: ev-g3b-aaa-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: ev-g3b-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: ev-g3c-aaa-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: ev-g3c-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: ov-g3b-aaa-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: ov-g3b-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: ov-g3c-aaa-emudhra.we-have-a-problem.com
+Rejected untrusted issuer: ov-g3c-emudhra.we-have-a-problem.com
+118 pinned roots verified; positive control accepted; all 12 incident chains rejected

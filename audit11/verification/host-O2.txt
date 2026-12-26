@@ -1,0 +1,84 @@
+PASS exact fragmented/truncated/oversized/deadline/NUL body and actual-peer origin gate
+Wi-Fi scan: capacity, failure cleanup, timeout, concurrent scan gate and retry hooks passed
+PASS bounded captive DNS multi-question/truncated/compressed/AAAA/capacity and 50000 varied packets; HTTP index and private IPv4 validation
+PASS actual DNS/connect path: alternate IPs, deduplication, IPv6 scope, fresh handles, one shared 5s connection budget
+PASS BM1370 UART: both valid frames survive CRC errors, all byte offsets and split first reads; aligned frames use one read each
+PASS: complete/short writes, timeout, write error, deadline, truncation, invalid arguments, concurrent frame serialization
+PASS: overdue/zero polling, queued work, fixed wakeup deadline, error unlock, full queue
+PASS: connect publish, in-flight share vs teardown, pool interrupt, repeated retire/reconnect
+HOST CONTROLLED CONTENTION: old check waited 250.125 ms; 3,000,000 nonblocking checks completed in 3.891 ms while mutex held
+PASS: 100,000 publish/retire cycles, 50,000 interrupts, 4 concurrent readers, 19879542 reader checks; inactive/wrong/retired/rollover tokens
+PASS: Gamma HCN, actual PLL, mask-dependent cadence, bounded fallback
+Efficiency coverage, profile isolation, invalid data and time weighting: PASS
+PASS: health warmup, persistence, stale/invalid telemetry, pause, recovery, rotating domains, clock rollback
+websocket bounded admission, owned payload, fd generation, backpressure, send failure, input cap passed
+Host reader benchmark: 7.653 ms, bytes=244808054
+log ring full-chunk newline grouping, partial continuation, oversized tail and absolute cursor passed
+PASS: thermal frequency/voltage sweeps, PLL invalid/valid inputs, failed and successful ramps
+PASS: 196608 masked-counter reference cases plus full-word wrap and reported regressions
+SV1 burst: 32 replies / 1 network read(s) / 0 bytes moved to compact tails
+PASS: V1 fragmented/coalesced lines, short silence, hard deadline, slow trickle, NUL, error, 64 KiB boundary, allocation failures, clean reconnect
+PASS: real monitor task includes pause/zero periods, one-hour decay, stale telemetry exclusion, invalid domain bounds and all four allocation failures
+PASS fresh-work timing bounds, 100000 bursts, newest job selected, 1200000 exact disposals
+PASS sender: priority under backpressure and before frame start, bounded queue, live BIP310 framing, no producer socket writes
+-O0 format
+PASS 10000 legacy and BIP310 submit format reference vectors, escaping, truncation, invalid inputs
+HOST ONLY ns/submit: reference p50=1349 p99=1436; specialized p50=801 p99=860; sink=66704000
+-O2 format
+PASS 10000 legacy and BIP310 submit format reference vectors, escaping, truncation, invalid inputs
+HOST ONLY ns/submit: reference p50=973 p99=1035; specialized p50=584 p99=635; sink=66704000
+-O0 sv2_io
+PASS SV2 I/O: fragmented writes, deadlines, shutdown, 113 small receives without heap allocation, large-frame fallback, certificate bounds
+-O2 sv2_io
+PASS SV2 I/O: fragmented writes, deadlines, shutdown, 113 small receives without heap allocation, large-frame fallback, certificate bounds
+-O0 sv2_clock
+PASS SV2 startup clock: delayed/early sync, ready fast path, initialization retry, timeout, shutdown, Wi-Fi loss
+-O2 sv2_clock
+PASS SV2 startup clock: delayed/early sync, ready fast path, initialization retry, timeout, shutdown, Wi-Fi loss
+-O0 authority
+PASS actual SV2 authority parser: known public Solo CK and Braiins keys, bad checksum, wrong version, empty key
+-O2 authority
+PASS actual SV2 authority parser: known public Solo CK and Braiins keys, bad checksum, wrong version, empty key
+-O0 setup_error
+PASS SV2 error codec, feature flags, extranonce snapshots, and SV1/SV2 first-work transitions
+-O2 setup_error
+PASS SV2 error codec, feature flags, extranonce snapshots, and SV1/SV2 first-work transitions
+-O0 pool settings
+PASS pool edits never replace live pointers: repeated edits, concurrent read, queue failure and deletion
+-O2 pool settings
+PASS pool edits never replace live pointers: repeated edits, concurrent read, queue failure and deletion
+PASS dispatch: standard one-shot, stale/paused work, cached targets, applied-mask cadence, V1/V2 cursors, ASIC regeneration and failed mask-write gating
+PASS dispatch: standard one-shot, stale/paused work, cached targets, applied-mask cadence, V1/V2 cursors, ASIC regeneration and failed mask-write gating
+PASS UART init/baud: all config, pin, install, drain and baud failures propagate and stop subsequent calls
+PASS ASIC fast-UART commands: 52 injected writes across four chip variants, reject every short or failed frame
+PASS ASIC retry resets frequency tracker on each hardware reset after partial ramp, including failed final retry
+PASS ASIC retry resets frequency tracker on each hardware reset after partial ramp, including failed final retry
+PASS interrupted overheat boot: 16 normal/flagged, regulator/reset/off failure cases; persisted flag not cleared
+PASS interrupted overheat boot: 16 normal/flagged, regulator/reset/off failure cases; persisted flag not cleared
+PASS source ordering: hold before protection tasks, fault prevents ASIC startup, high-fan guard and existing Settings override/restart route retained
+PASS SV2: control traffic with valid work is allowed; control traffic after an unusable new tip expires at the original deadline
+PASS SV2: all eight colliding future IDs, duplicate and unknown activations, passive deadline, batched/replayed/error ACKs, explicit versus transient refusals
+PASS production SV2 failback: authenticated Standard/Extended, same transport/Noise handoff, wrong channel/ID, timeout, close, rejection, cancellation
+PASS SV2: control traffic with valid work is allowed; control traffic after an unusable new tip expires at the original deadline
+PASS SV2: all eight colliding future IDs, duplicate and unknown activations, passive deadline, batched/replayed/error ACKs, explicit versus transient refusals
+PASS production SV2 failback: authenticated Standard/Extended, same transport/Noise handoff, wrong channel/ID, timeout, close, rejection, cancellation
+PASS coordinator: no failback on a failed qualification, manual fallback, offline Wi-Fi, receiver creation failure, shutdown timeout, or candidate in flight
+PASS coordinator: no failback on a failed qualification, manual fallback, offline Wi-Fi, receiver creation failure, shutdown timeout, or candidate in flight
+PASS stats: warm/torn best record, legacy upgrade, no active or candidate flash writes, retry and coalescing, cold recovery
+PASS stats: warm/torn best record, legacy upgrade, no active or candidate flash writes, retry and coalescing, cold recovery
+PASS: board estimate requires two fresh reads; cached display preserved, fail/slow/expired/reversed samples excluded.
+PASS: board estimate requires two fresh reads; cached display preserved, fail/slow/expired/reversed samples excluded.
+PASS V1: 4s control messages preserve valid work; after extranonce invalidation they cannot extend the 30s replacement deadline
+PASS V1 JSON stream: rejected and no-work probes, cancellation, same socket/TLS owner and buffered jobs, live mask and extranonce changes
+PASS V1: 4s control messages preserve valid work; after extranonce invalidation they cannot extend the 30s replacement deadline
+PASS V1 JSON stream: rejected and no-work probes, cancellation, same socket/TLS owner and buffered jobs, live mask and extranonce changes
+PASS Gamma TX: complete/short/zero/negative writes, packet CRC, slot validity and ownership across 80 sends
+PASS actual power task: manual 525/625/650/675 MHz, 1150/1200/1225/1250 mV, no 55C cap, ordered changes, pause/resume, voltage failure, original overheat recovery, fail-closed missing temperature, consecutive cool samples, failed recovery persistence keeps ASIC off, immediate runtime overheat guard before storage, failed overheat flag persistence keeps ASIC off, thermal shutdown skips ramp and failed ramp or UART drain prevents lower-voltage operation
+PASS actual power task: manual 525/625/650/675 MHz, 1150/1200/1225/1250 mV, no 55C cap, ordered changes, pause/resume, voltage failure, original overheat recovery, fail-closed missing temperature, consecutive cool samples, failed recovery persistence keeps ASIC off, immediate runtime overheat guard before storage, failed overheat flag persistence keeps ASIC off, thermal shutdown skips ramp and failed ramp or UART drain prevents lower-voltage operation
+PASS fan high guard checks immediate runtime flag before persisted NVS flag
+PASS actual TPS546 setter: 81 command values, invalid inputs, 9 enable failures (incl mode read & unsupported mode), 3 disable failures and read-back verification
+PASS actual TPS546 setter: 81 command values, invalid inputs, 9 enable failures (incl mode read & unsupported mode), 3 disable failures and read-back verification
+PASS actual startup protection register helpers: write failure, read failure and mismatched readback fail closed
+PASS actual startup protection register helpers: write failure, read failure and mismatched readback fail closed
+PASS 7929856 masks/clocks and 100000 retry + sensor sequences
+PASS 80602 readiness/candidate schedules

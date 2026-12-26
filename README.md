@@ -1,6 +1,6 @@
 # Gamma 601 Audit 11 · v2.15.4-vex-mod-dual-audit11
 
-Audit 11 source candidate. The root OTA remains Audit 10 until this workflow publishes verified evidence.
+Audit 11 OTA published after build, browser and host regressions, trust-store verification and QEMU validation. See audit11/verification and ESP-MINER-SHA256.txt.
 
 [Verified Audit 10 rollback](https://github.com/itsvex123/Axe-OS-Firmware-update/raw/7345d66a93399a6e5ba32ae2721d2205206e7671/esp-miner.bin).
 

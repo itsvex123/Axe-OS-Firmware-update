@@ -1,0 +1,21 @@
+-O0 hash_final PASS 2048 independent hash vectors, 0..32 merkle levels, 64 crypto failure positions, unaligned/in-place byte ordering, 10000 legacy packet/midstate comparisons; BM1370 fast header uses zero vs four software SHA compression calls
+ 
+-O0 timing PASS immediate reply before write returns, failed writes, modulo collisions, duplicate replies, oversized frames, private authorization, 200000 threaded tracking cycles
+ 
+-O0 binding PASS immutable extranonce/difficulty/mask ownership, transactional allocation failure, invalid widths/difficulties, 100000 replacement cycles
+ 
+-O0 epoch_queue PASS 100000 clean/extranonce epochs, stale token rejection, rollover, no socket reconnect, 100000 atomic queue replacements and exact disposal
+ 
+-O0 job_generation PASS actual V1 work generator: no hashing/allocation while paused, BM1370 header output, frozen pool parameters, all three allocation failures, crypto failure, stale epoch rejection, offline self-test and legacy midstate path
+ 
+-O2 hash_final PASS 2048 independent hash vectors, 0..32 merkle levels, 64 crypto failure positions, unaligned/in-place byte ordering, 10000 legacy packet/midstate comparisons; BM1370 fast header uses zero vs four software SHA compression calls
+ 
+-O2 timing PASS immediate reply before write returns, failed writes, modulo collisions, duplicate replies, oversized frames, private authorization, 200000 threaded tracking cycles
+ 
+-O2 binding PASS immutable extranonce/difficulty/mask ownership, transactional allocation failure, invalid widths/difficulties, 100000 replacement cycles
+ 
+-O2 epoch_queue PASS 100000 clean/extranonce epochs, stale token rejection, rollover, no socket reconnect, 100000 atomic queue replacements and exact disposal
+ 
+-O2 job_generation PASS actual V1 work generator: no hashing/allocation while paused, BM1370 header output, frozen pool parameters, all three allocation failures, crypto failure, stale epoch rejection, offline self-test and legacy midstate path
+ 
+PASS five final-release harnesses at O0 and O2 with ASan/UBSan.
