@@ -49,7 +49,7 @@ export class AppLayoutComponent implements OnDestroy {
             }
         });
 
-        this.router.events.pipe(filter(event => event instanceof NavigationEnd))
+        this.router.events.pipe(filter(event => event instanceof NavigationEnd), takeUntil(this.destroy$))
             .subscribe(() => {
                 this.hideMenu();
                 this.hideProfileMenu();

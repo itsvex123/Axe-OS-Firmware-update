@@ -3,7 +3,7 @@ import { isFrequencyLow } from 'src/app/utils/common-functions';
 import { Component, OnDestroy, OnInit, ViewChild, HostListener } from '@angular/core';
 import { AbstractControl, FormBuilder, FormGroup, Validators, FormControl, ValidationErrors } from '@angular/forms';
 import { ToastrService } from 'ngx-toastr';
-import { forkJoin, catchError, from, map, mergeMap, of, take, timeout, toArray, Observable, Subscription } from 'rxjs';
+import { forkJoin, catchError, from, map, mergeMap, of, take, timeout, finalize, toArray, Observable, Subscription } from 'rxjs';
 import { LocalStorageService } from 'src/app/local-storage.service';
 import { LayoutService } from "../../layout/service/app.layout.service";
 import { SystemApiService } from 'src/app/services/system.service';
@@ -184,7 +184,7 @@ export class SwarmComponent implements OnInit, OnDestroy {
       }
       this.scanNetwork();
     } else {
-      this.swarm = swarmData;
+      this.swarm = Array.isArray(swarmData) ? swarmData.filter(Boolean) : [];
       this.refreshList(true);
     }
   }
@@ -334,7 +334,7 @@ private isIpAddress(value: string): boolean {
         ),
         map(bundle => {
           if (bundle === null) {
-            return null;
+            throw new Error('Device offline');
           }
           const { info, asic, ipv4 } = bundle;
 
@@ -347,6 +347,7 @@ private isIpAddress(value: string): boolean {
             ...info,
             ...asic,
             ...this.numerizeDeviceBestDiffs(info as ISystemInfo),
+            offline: false,
             ipv4: ipv4 ?? existingDevice?.['ipv4']
           };
           return this.fallbackDeviceModel(result);
@@ -415,18 +416,16 @@ private isIpAddress(value: string): boolean {
   }
 
   public postAction(device: any, action: string) {
+    if (device.offline || !device.connectionAddress) { this.toastr.warning('Target is offline'); return; }
     if (action === 'restart' && !confirm('Are you sure you want to restart the device?')) {
       return;
     }
     this.httpClient.post(`http://${device.connectionAddress}/api/system/${action}`, {}, { responseType: 'text' }).pipe(
-      timeout(800),
+      timeout(3000),
       catchError(error => {
-        if ((action === 'restart' || action === 'identify') && (error.status === 200 || error.status === 0 || error.name === 'HttpErrorResponse' || error.statusText === 'Unknown Error')) {
-          if (action === 'restart') {
-            return of('System will restart shortly');
-          } else {
-            return of('Identify signal sent - device should say "Hi!"');
-          }
+        if (error.status === 0 || error.name === 'TimeoutError') {
+          this.toastr.warning('Command outcome not confirmed. Check the target device before retrying.', this.getDeviceDisplayName(device));
+          return of(null);
         }
         let errorMsg = `Failed to ${action} device at ${this.getDeviceDisplayName(device)}`;
         if (error.name === 'TimeoutError') {
@@ -465,6 +464,7 @@ private isIpAddress(value: string): boolean {
       deviceModel: existingDevice?.deviceModel || 'Other',
       swarmColor: existingDevice?.swarmColor || 'gray',
       asicCount: existingDevice?.asicCount || 1,
+      offline: true,
       hashRate: 0,
       sharesAccepted: 0,
       power: 0,
@@ -478,7 +478,7 @@ private isIpAddress(value: string): boolean {
   };
 
   public refreshList(fetchAsic: boolean = true) {
-    if (this.scanning) {
+    if (this.scanning || this.isRefreshing) {
       return;
     }
 
@@ -486,17 +486,15 @@ private isIpAddress(value: string): boolean {
     const addresses = this.swarm.filter(Boolean).map(axeOs => axeOs.connectionAddress);
     this.isRefreshing = true;
 
-    this.getAllDeviceInfo(addresses, this.refreshErrorHandler, fetchAsic).subscribe({
+    this.getAllDeviceInfo(addresses, this.refreshErrorHandler, fetchAsic).pipe(finalize(() => this.isRefreshing = false)).subscribe({
       next: (result) => {
-        this.swarm = result;
+        this.swarm = result.filter(Boolean);
         this.sortSwarm();
         this.saveSwarmData();
         this.calculateTotals();
         this.isRefreshing = false;
       },
-      complete: () => {
-        this.isRefreshing = false;
-      }
+      error: () => this.toastr.error('Swarm refresh failed')
     });
   }
 
@@ -569,8 +567,8 @@ private isIpAddress(value: string): boolean {
     if (data.deviceModel && data.swarmColor && data.poolDifficulty && data.hashRate) return data;
     const deviceModel = data.deviceModel || this.deriveDeviceModel(data);
     const swarmColor = data.swarmColor || this.deriveSwarmColor(deviceModel);
-    const poolDifficulty = data.poolDifficulty || data.stratumDiff;
-    const hashRate = data.hashRate || data.hashRate_10m;
+    const poolDifficulty = data.poolDifficulty ?? data.stratumDiff;
+    const hashRate = data.hashRate ?? data.hashRate_10m;
     return { ...data, deviceModel, swarmColor, poolDifficulty, hashRate };
   }
 
@@ -625,8 +623,8 @@ private isIpAddress(value: string): boolean {
     merged.swarmColor = merged.swarmColor || this.deriveSwarmColor(merged.deviceModel);
     merged.asicCount = merged.asicCount || 1;
 
-    merged.poolDifficulty = merged.poolDifficulty || info.stratumDiff;
-    merged.hashRate = merged.hashRate || info.hashRate_10m;
+    merged.poolDifficulty = merged.poolDifficulty ?? info.stratumDiff;
+    merged.hashRate = merged.hashRate ?? info.hashRate_10m;
     if (typeof merged.bestDiff === 'string') merged.bestDiff = this.parseSuffixString(merged.bestDiff);
     if (typeof merged.bestSessionDiff === 'string') merged.bestSessionDiff = this.parseSuffixString(merged.bestSessionDiff);
 

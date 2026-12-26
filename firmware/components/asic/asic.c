@@ -79,48 +79,38 @@ bool ASIC_send_work(GlobalState * GLOBAL_STATE, bm_job * next_job)
     next_job->slot_sequence = sequence;
     switch (GLOBAL_STATE->DEVICE_CONFIG.family.asic.id) {
         case BM1397:
-            BM1397_send_work(GLOBAL_STATE, next_job);
-            break;
+            return BM1397_send_work(GLOBAL_STATE, next_job);
         case BM1366:
-            BM1366_send_work(GLOBAL_STATE, next_job);
-            break;
+            return BM1366_send_work(GLOBAL_STATE, next_job);
         case BM1368:
-            BM1368_send_work(GLOBAL_STATE, next_job);
-            break;
+            return BM1368_send_work(GLOBAL_STATE, next_job);
         case BM1370:
             return BM1370_send_work(GLOBAL_STATE, next_job);
         case BM1373:
-            BM1373_send_work(GLOBAL_STATE, next_job);
-            break;
+            return BM1373_send_work(GLOBAL_STATE, next_job);
         default:
             ESP_LOGE(TAG, "Unknown ASIC id %d — cannot send work", GLOBAL_STATE->DEVICE_CONFIG.family.asic.id);
             free_bm_job(next_job);
             return false;
     }
-    return true;
 }
 
-void ASIC_set_version_mask(GlobalState * GLOBAL_STATE, uint32_t mask)
+bool ASIC_set_version_mask(GlobalState * GLOBAL_STATE, uint32_t mask)
 {
     switch (GLOBAL_STATE->DEVICE_CONFIG.family.asic.id) {
         case BM1397:
-            BM1397_set_version_mask(mask);
-            break;
+            return BM1397_set_version_mask(mask);
         case BM1366:
-            BM1366_set_version_mask(mask);
-            break;
+            return BM1366_set_version_mask(mask);
         case BM1368:
-            BM1368_set_version_mask(mask);
-            break;
+            return BM1368_set_version_mask(mask);
         case BM1370:
-            BM1370_set_version_mask(mask);
-            break;
+            return BM1370_set_version_mask(mask);
         case BM1373:
-            BM1373_set_version_mask(mask);
-            break;
+            return BM1373_set_version_mask(mask);
         default:
             ESP_LOGE(TAG, "Unknown ASIC id %d — cannot set version mask", GLOBAL_STATE->DEVICE_CONFIG.family.asic.id);
-            break;
+            return false;
     }
 }
 

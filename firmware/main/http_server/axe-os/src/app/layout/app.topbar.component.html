@@ -85,22 +85,22 @@
           </a>
         </li>
         <li>
-          <a class="block py-2 text-main cursor-pointer"
+          <button type="button" class="block py-2 text-main cursor-pointer" [disabled]="miningCommandPending || restartPending" [attr.aria-label]="isMiningPaused ? 'Resume Mining' : 'Pause Mining'"
             tooltipPosition="bottom"
             [appTooltip]="isMiningPaused ? 'Resume Mining' : 'Pause Mining'"
             (click)="toggleMiningPaused()"
             >
             <i class="pi text-xl block" [ngClass]="isMiningPaused ? 'pi-play-circle' : 'pi-pause-circle'"></i>
-          </a>
+          </button>
         </li>
         <li>
-          <a class="block py-2 text-main cursor-pointer"
+          <button type="button" class="block py-2 text-main cursor-pointer" [disabled]="restartPending || miningCommandPending" aria-label="Restart miner"
             tooltipPosition="bottom"
             appTooltip="Restart"
             (click)="restart()"
             >
             <i class="pi pi-refresh text-xl block"></i>
-          </a>
+          </button>
         </li>
       </ul>
     }

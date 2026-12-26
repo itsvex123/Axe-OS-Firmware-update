@@ -140,6 +140,8 @@ float nvs_config_get_float(NvsConfigKey key);
 void nvs_config_set_float(NvsConfigKey key, float value);
 bool nvs_config_get_bool(NvsConfigKey key);
 void nvs_config_set_bool(NvsConfigKey key, bool value);
+bool nvs_config_save_overheat_mode(bool enabled);
+bool nvs_config_save_recovery_settings(uint16_t voltage_mv, float frequency_mhz);
 bool nvs_config_has_key(NvsConfigKey key);
 Settings *nvs_config_get_settings(NvsConfigKey key);
 

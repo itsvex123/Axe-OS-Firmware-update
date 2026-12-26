@@ -1,4 +1,7 @@
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 #include "esp_err.h"
 #include "esp_check.h"
 #include "lvgl.h"
@@ -28,10 +31,23 @@ static void IRAM_ATTR button_isr_handler(void *arg)
     button_state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
+static portMUX_TYPE ota_mux = portMUX_INITIALIZER_UNLOCKED;
+static int64_t ota_deadline_us;
+bool input_ota_unlocked(void)
+{
+    int64_t now=esp_timer_get_time();
+    portENTER_CRITICAL(&ota_mux);
+    bool allowed=ota_deadline_us>now;
+    portEXIT_CRITICAL(&ota_mux);
+    return allowed;
+}
+
 static void button_short_clicked_event_cb(lv_event_t *e)
 {
     ESP_LOGI(TAG, "Short button click detected");
-    button_short_clicked_fn();
+    int64_t deadline=esp_timer_get_time()+INT64_C(120000000);
+    portENTER_CRITICAL(&ota_mux); ota_deadline_us=deadline; portEXIT_CRITICAL(&ota_mux);
+    if (button_short_clicked_fn) button_short_clicked_fn();
 }
 
 static void button_long_pressed_event_cb(lv_event_t *e)

@@ -1,5 +1,5 @@
 import { Component, ElementRef, Input, ViewChild, OnInit, OnDestroy } from '@angular/core';
-import { Observable, Subject, takeUntil } from 'rxjs';
+import { Observable, Subject, takeUntil, finalize, timeout } from 'rxjs';
 import { ToastrService } from 'ngx-toastr';
 import { SystemApiService } from 'src/app/services/system.service';
 import { LiveDataService } from 'src/app/services/live-data.service';
@@ -20,6 +20,8 @@ export class AppTopBarComponent implements OnInit, OnDestroy {
   public sensitiveDataHidden: boolean = false;
   public isMiningPaused: boolean = false;
   public isWidgetPanelOpen = false;
+  public miningCommandPending = false;
+  public restartPending = false;
 
   @Input() isAPMode: boolean = false;
 
@@ -60,24 +62,28 @@ export class AppTopBarComponent implements OnInit, OnDestroy {
   }
 
   public toggleMiningPaused() {
+    if (this.miningCommandPending || this.restartPending) return;
+    this.miningCommandPending = true;
     const action = this.isMiningPaused
       ? this.systemService.resumeMining()
       : this.systemService.pauseMining();
     const newPausedState = !this.isMiningPaused;
-    action.subscribe({
+    action.pipe(timeout(5000), takeUntil(this.destroy$), finalize(() => this.miningCommandPending = false)).subscribe({
       next: (response) => {
         this.isMiningPaused = newPausedState;
         this.toastr.success(response.message);
       },
-      error: () => this.toastr.error('Failed to change mining state')
+      error: () => this.toastr.warning('Mining state change not confirmed. Check live status before retrying.')
     });
   }
 
   public restart() {
+    if (this.restartPending || this.miningCommandPending) return;
     if (confirm('Are you sure you want to restart the device?')) {
-      this.systemService.restart().subscribe({
+      this.restartPending = true;
+      this.systemService.restart().pipe(timeout(5000), takeUntil(this.destroy$), finalize(() => this.restartPending = false)).subscribe({
         next: () => this.toastr.success('Device restarted'),
-        error: () => this.toastr.error('Restart failed')
+        error: () => this.toastr.warning('Restart not confirmed. Check the miner before retrying.')
       });
     }
   }

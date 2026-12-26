@@ -42,6 +42,9 @@ typedef struct {
     ConfigType type;
     ConfigValue value;
     int index;
+    // A synchronous safety update owns its semaphore and result until ack.
+    SemaphoreHandle_t completion;
+    esp_err_t *result;
 } ConfigUpdate;
 
 static const char * TAG = "nvs_config";
@@ -324,14 +327,15 @@ static void nvs_config_init_fallback(NvsConfigKey key, Settings * setting)
     }
 }
 
-static void nvs_config_apply_fallback(NvsConfigKey key, Settings * setting)
+static esp_err_t nvs_config_apply_fallback(NvsConfigKey key, Settings * setting)
 {
     if (key == NVS_CONFIG_ASIC_FREQUENCY) {
-        nvs_set_u16(handle, FALLBACK_KEY_ASICFREQUENCY, (uint16_t) setting->value[0].f);
+        return nvs_set_u16(handle, FALLBACK_KEY_ASICFREQUENCY, (uint16_t) setting->value[0].f);
     }
     if (key == NVS_CONFIG_MANUAL_FAN_SPEED) {
-        nvs_set_u16(handle, FALLBACK_KEY_FANSPEED, setting->value[0].u16);
+        return nvs_set_u16(handle, FALLBACK_KEY_FANSPEED, setting->value[0].u16);
     }
+    return ESP_OK;
 }
 
 static void nvs_task(void *pvParameters)
@@ -340,8 +344,9 @@ static void nvs_task(void *pvParameters)
         ConfigUpdate update;
         if (xQueueReceive(nvs_save_queue, &update, portMAX_DELAY) == pdTRUE) {
             Settings *setting = nvs_config_get_settings(update.key);
+            esp_err_t ret = ESP_ERR_INVALID_ARG;
             if (setting && setting->type == update.type) {
-                esp_err_t ret = ESP_OK;
+                ret = ESP_OK;
 
                 char key[NVS_KEY_NAME_MAX_SIZE];
                 get_nvs_key_name(setting, update.index, key);
@@ -396,7 +401,7 @@ static void nvs_task(void *pvParameters)
                         break;
                 }
 
-                nvs_config_apply_fallback(update.key, setting);
+                if (ret == ESP_OK) ret = nvs_config_apply_fallback(update.key, setting);
 
                 if (ret == ESP_OK) {
                     ret = nvs_commit(handle);
@@ -408,6 +413,10 @@ static void nvs_task(void *pvParameters)
             } 
             else if (update.type == TYPE_STR) {
                 free(update.value.str);
+            }
+            if (update.completion) {
+                *update.result = ret;
+                xSemaphoreGive(update.completion);
             }
         }
     }
@@ -514,7 +523,8 @@ esp_err_t nvs_config_init(void)
                     if (ret == ESP_OK) {
                         char *end;
                         float parsed = strtof(buf, &end);
-                        if (end != buf && *end == '\0') {
+                        if (end != buf && *end == '\0' && isfinite(parsed) &&
+                            (setting->max <= setting->min || (parsed >= setting->min && parsed <= setting->max))) {
                             setting->value[idx].f = parsed;
                             setting->is_set = true;
                         } else {
@@ -542,6 +552,7 @@ esp_err_t nvs_config_init(void)
     }
 
     nvs_save_queue = xQueueCreate(20, sizeof(ConfigUpdate));
+    if (!nvs_save_queue) return ESP_ERR_NO_MEM;
 
     nvs_cache_mutex = xSemaphoreCreateMutex();
     if (!nvs_cache_mutex) {
@@ -740,7 +751,7 @@ float nvs_config_get_float(NvsConfigKey key)
 void nvs_config_set_float(NvsConfigKey key, float value)
 {
     Settings *setting = nvs_config_get_settings(key);
-    if (!setting || setting->type != TYPE_FLOAT || fabsf(setting->value[0].f - value) < 0.001f) return;
+    if (!isfinite(value) || !setting || setting->type != TYPE_FLOAT || fabsf(setting->value[0].f - value) < 0.001f) return;
 
     ConfigUpdate update = { .key = key, .type = TYPE_FLOAT, .value.f = value };
     xQueueSend(nvs_save_queue, &update, portMAX_DELAY);
@@ -770,6 +781,41 @@ void nvs_config_set_bool(NvsConfigKey key, bool value)
 
     ConfigUpdate update = { .key = key, .type = TYPE_BOOL, .value.b = value };
     xQueueSend(nvs_save_queue, &update, portMAX_DELAY);
+}
+
+// Safety-only persistence barrier. The caller must hold the ASIC powered off.
+// No timeout after enqueue: the worker owns the stack result until signalling,
+// and the worker completes bounded NVS calls before the semaphore is released.
+static bool save_safety_setting(ConfigUpdate update)
+{
+    if (!nvs_save_queue) return false;
+    SemaphoreHandle_t completion = xSemaphoreCreateBinary();
+    if (!completion) return false;
+    esp_err_t result = ESP_FAIL;
+    update.completion = completion;
+    update.result = &result;
+    bool ok = xQueueSend(nvs_save_queue, &update, pdMS_TO_TICKS(1000)) == pdTRUE;
+    if (ok) {
+        xSemaphoreTake(completion, portMAX_DELAY);
+        ok = result == ESP_OK;
+    }
+    vSemaphoreDelete(completion);
+    return ok;
+}
+bool nvs_config_save_overheat_mode(bool enabled)
+{
+    ConfigUpdate update = { .key = NVS_CONFIG_OVERHEAT_MODE, .type = TYPE_BOOL, .value.b = enabled };
+    return save_safety_setting(update);
+}
+bool nvs_config_save_recovery_settings(uint16_t voltage_mv, float frequency_mhz)
+{
+    if (!voltage_mv || !isfinite(frequency_mhz) || frequency_mhz < 50.0f ||
+        frequency_mhz > UINT16_MAX) return false;
+    // Clock first; a power interruption after either commit never leaves new
+    // reduced voltage paired with the old faster clock.
+    ConfigUpdate f = { .key = NVS_CONFIG_ASIC_FREQUENCY, .type = TYPE_FLOAT, .value.f = frequency_mhz };
+    ConfigUpdate v = { .key = NVS_CONFIG_ASIC_VOLTAGE, .type = TYPE_U16, .value.u16 = voltage_mv };
+    return save_safety_setting(f) && save_safety_setting(v);
 }
 
 bool nvs_config_has_key(NvsConfigKey key)

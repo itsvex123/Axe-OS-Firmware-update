@@ -39,6 +39,8 @@
 #include "display.h"
 #include "mdns.h"
 #include "http_server.h"
+#include "http_validation.h"
+#include "input.h"
 #include "embedded_web_ui.h"
 #include "websocket.h"
 #include "websocket_log.h"
@@ -240,63 +242,47 @@ typedef struct rest_server_context
     char scratch[SCRATCH_BUFSIZE];
 } rest_server_context_t;
 
-#define CHECK_FILE_EXTENSION(filename, ext) (strcasecmp(&filename[strlen(filename) - strlen(ext)], ext) == 0)
+#define CHECK_FILE_EXTENSION(filename, ext) (strlen(filename) >= strlen(ext) && strcasecmp(&filename[strlen(filename) - strlen(ext)], ext) == 0)
 
-static esp_err_t ip_in_private_range(uint32_t address) {
-    uint32_t ip_address = ntohl(address);
-
-    // 10.0.0.0 - 10.255.255.255 (Class A)
-    if ((ip_address >= 0x0A000000) && (ip_address <= 0x0AFFFFFF)) {
-        return ESP_OK;
-    }
-
-    // 172.16.0.0 - 172.31.255.255 (Class B)
-    if ((ip_address >= 0xAC100000) && (ip_address <= 0xAC1FFFFF)) {
-        return ESP_OK;
-    }
-
-    // 192.168.0.0 - 192.168.255.255 (Class C)
-    if ((ip_address >= 0xC0A80000) && (ip_address <= 0xC0A8FFFF)) {
-        return ESP_OK;
-    }
-
-    return ESP_FAIL;
+// An Origin is not peer authentication. Require real private IPv4 (or mapped IPv4)
+static bool peer_private(int fd) {
+    struct sockaddr_storage addr = {0};
+    socklen_t n=sizeof(addr); uint32_t ip=0;
+    if (getpeername(fd,(struct sockaddr *)&addr,&n)) return false;
+    if (addr.ss_family==AF_INET && n>=sizeof(struct sockaddr_in)) {
+        ip=((struct sockaddr_in*)&addr)->sin_addr.s_addr;
+    } else if (addr.ss_family==AF_INET6 && n>=sizeof(struct sockaddr_in6)) {
+        const uint8_t *bytes=((struct sockaddr_in6*)&addr)->sin6_addr.s6_addr;
+        const uint8_t prefix[12]={0,0,0,0,0,0,0,0,0,0,255,255};
+        if (memcmp(bytes,prefix,sizeof(prefix))) return false;
+        memcpy(&ip,bytes+12,4);
+    } else return false;
+    return http_private_ipv4(ntohl(ip));
 }
-
-static uint32_t extract_origin_ip_addr(char *origin)
-{
-    char host_str[128];
-    uint32_t origin_ip_addr = 0;
-
-    // Find the start of the hostname in the Origin header
-    const char *prefix = "http://";
-    char *host_start = strstr(origin, prefix);
-    if (host_start) {
-        host_start += strlen(prefix); // Move past "http://"
-
-        // Extract the hostname portion (up to the next '/')
-        char *host_end = strchr(host_start, '/');
-        size_t host_len = host_end ? (size_t)(host_end - host_start) : strlen(host_start);
-        if (host_len < sizeof(host_str)) {
-            strncpy(host_str, host_start, host_len);
-            host_str[host_len] = '\0'; // Null-terminate the string
-
-            // Check if it's an IP address or hostname
-            struct in_addr addr;
-            if (inet_pton(AF_INET, host_str, &addr) == 1) {
-                origin_ip_addr = addr.s_addr;
-                ESP_LOGD(CORS_TAG, "Extracted IP address %lu", origin_ip_addr);
-            } else {
-                ESP_LOGD(CORS_TAG, "Origin contains hostname: %s (not an IP)", host_str);
-                // For hostnames, return 0 to indicate it's not an IP address
-                origin_ip_addr = 0;
-            }
-        } else {
-            ESP_LOGW(CORS_TAG, "Hostname string is too long: %s", host_start);
+static bool origin_local(const char *origin) {
+    const char *p = !strncmp(origin,"http://",7) ? origin+7 :
+                    !strncmp(origin,"https://",8) ? origin+8 : NULL;
+    if (!p || !*p) return false;
+    char host[128]; size_t n=strcspn(p,":");
+    if (!n || n>=sizeof(host)) return false;
+    memcpy(host,p,n); host[n]=0;
+    if (p[n]) {
+        const char *port=p+n+1;
+        unsigned val=0;
+        if (!*port) return false;
+        for (;*port;++port) {
+            if (*port<'0'||*port>'9' || val>6553) return false;
+            val=val*10+(*port-'0');
         }
+        if (!val || val>65535) return false;
     }
-
-    return origin_ip_addr;
+    struct in_addr ipv4;
+    if (inet_pton(AF_INET,host,&ipv4)==1) return http_private_ipv4(ntohl(ipv4.s_addr));
+    for (size_t i=0;i<n;i++) {
+        char c=host[i];
+        if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='.')) return false;
+    }
+    return !strchr(host,'.') || (n>6 && !strcasecmp(host+n-6,".local"));
 }
 
 // Helper function to normalize hostname by stripping ".local" suffix if present
@@ -319,125 +305,31 @@ static void normalize_hostname(char *hostname, size_t max_len) {
     }
 }
 
-esp_err_t is_network_allowed(httpd_req_t * req)
+esp_err_t is_network_allowed(httpd_req_t *req)
 {
-    if (GLOBAL_STATE->SYSTEM_MODULE.ap_enabled == true) {
-        ESP_LOGI(CORS_TAG, "Device in AP mode. Allowing CORS.");
-        return ESP_OK;
-    }
-
-    int sockfd = httpd_req_to_sockfd(req);
-    char ipstr[INET6_ADDRSTRLEN];
-    struct sockaddr_in6 addr;   // esp_http_server uses IPv6 addressing
-    socklen_t addr_size = sizeof(addr);
-
-    if (getpeername(sockfd, (struct sockaddr *)&addr, &addr_size) < 0) {
-        ESP_LOGE(CORS_TAG, "Error getting client IP");
-        return ESP_FAIL;
-    }
-
-    uint32_t request_ip_addr = addr.sin6_addr.un.u32_addr[3];
-
-    // // Convert to IPv6 string
-    // inet_ntop(AF_INET, &addr.sin6_addr, ipstr, sizeof(ipstr));
-
-    // Convert to IPv4 string
-    inet_ntop(AF_INET, &request_ip_addr, ipstr, sizeof(ipstr));
-
-    // Attempt to get the Origin header.
+    if (!peer_private(httpd_req_to_sockfd(req))) return ESP_FAIL;
+    size_t n = httpd_req_get_hdr_value_len(req,"Origin");
+    if (!n) return ESP_OK;
     char origin[128];
-    uint32_t origin_ip_addr;
-    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK) {
-        ESP_LOGD(CORS_TAG, "Origin header: %s", origin);
-        origin_ip_addr = extract_origin_ip_addr(origin);
-    } else {
-        ESP_LOGD(CORS_TAG, "No origin header found.");
-        origin_ip_addr = request_ip_addr;
-    }
+    if (n>=sizeof(origin) || httpd_req_get_hdr_value_str(req,"Origin",origin,sizeof(origin))!=ESP_OK) return ESP_FAIL;
+    return origin_local(origin) ? ESP_OK : ESP_FAIL;
+}
 
-    if (origin_ip_addr != 0 && ip_in_private_range(origin_ip_addr) == ESP_OK && ip_in_private_range(request_ip_addr) == ESP_OK) {
-        ESP_LOGD(CORS_TAG, "Origin and IP both in private range. Allowing.");
-        return ESP_OK;
-    }
-    
-    // If origin contains hostname (origin_ip_addr == 0), proceed to hostname validation
-    if (origin_ip_addr == 0) {
-        ESP_LOGD(CORS_TAG, "Origin contains hostname, proceeding to hostname validation");
-    }
-
-    // Check if Origin header matches the avahi hostname or is a local-network hostname
-    if (httpd_req_get_hdr_value_len(req, "Origin") > 0) {
-        httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin));
-        ESP_LOGD(CORS_TAG, "Origin header: %s", origin);
-
-        // Extract the host portion from the origin for local-hostname validation
-        char host_str[128] = {0};
-        const char *prefix = "http://";
-        char *host_start = strstr(origin, prefix);
-        bool is_local_hostname = false;
-        if (host_start) {
-            host_start += strlen(prefix);
-            // Strip port if present
-            char *colon = strchr(host_start, ':');
-            char *slash = strchr(host_start, '/');
-            size_t host_len = 0;
-            if (colon) {
-                host_len = colon - host_start;
-            } else if (slash) {
-                host_len = slash - host_start;
-            } else {
-                host_len = strlen(host_start);
-            }
-            if (host_len > 0 && host_len < sizeof(host_str)) {
-                strncpy(host_str, host_start, host_len);
-                host_str[host_len] = '\0';
-
-                // Allow any .local hostname (mDNS, inherently local network)
-                size_t hlen = strlen(host_str);
-                if (hlen > 6 && strcasecmp(host_str + hlen - 6, ".local") == 0) {
-                    is_local_hostname = true;
-                    ESP_LOGD(CORS_TAG, "Origin host '%s' is a .local mDNS hostname - allowing", host_str);
-                }
-                // Allow any bare hostname (no dots, only resolvable on local network)
-                else if (strchr(host_str, '.') == NULL) {
-                    is_local_hostname = true;
-                    ESP_LOGD(CORS_TAG, "Origin host '%s' is a bare local hostname - allowing", host_str);
-                }
-            }
+esp_err_t HTTP_read_json_body(httpd_req_t *req, char *buf, size_t cap)
+{
+    size_t total = req->content_len, off=0;
+    if (!total || total>=cap) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid request length"); return ESP_FAIL; }
+    int64_t deadline=esp_timer_get_time()+INT64_C(10000000);
+    while (off<total) {
+        int received=httpd_req_recv(req,buf+off,total-off);
+        if (received<=0 || (size_t)received>total-off || esp_timer_get_time()>=deadline) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Incomplete request body"); return ESP_FAIL;
         }
-
-        if (is_local_hostname) {
-            ESP_LOGD(CORS_TAG, "Request from local hostname - allowing access");
-            return ESP_OK;
-        }
-
-        // Fall back to exact match against this device's configured hostname
-        char *hostname = nvs_config_get_string(NVS_CONFIG_HOSTNAME);
-        ESP_LOGD(CORS_TAG, "Configured hostname: %s", hostname);
-        // Match origin as http://<hostname>.local[:port] or http://<hostname>[:port]
-        const char *patterns[] = { "http://%s.local", "http://%s" };
-        bool matched = false;
-        for (int i = 0; i < 2 && !matched; i++) {
-            char expected[256];
-            snprintf(expected, sizeof(expected), patterns[i], hostname);
-            size_t len = strlen(expected);
-            // Origin must start with expected, followed by end-of-string or ':port'
-            if (strncmp(origin, expected, len) == 0 &&
-                (origin[len] == '\0' || origin[len] == ':')) {
-                matched = true;
-            }
-        }
-        free(hostname);
-        if (matched) {
-            ESP_LOGD(CORS_TAG, "Request from hostname - allowing access");
-            return ESP_OK;
-        }
-    } else {
-        ESP_LOGD(CORS_TAG, "No Origin header found");
+        off+=(size_t)received;
     }
-
-    ESP_LOGI(CORS_TAG, "Client is NOT in the private ip ranges or same range as server.");
-    return ESP_FAIL;
+    if (memchr(buf,0,total)) { httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Embedded NUL"); return ESP_FAIL; }
+    buf[total]=0;
+    return ESP_OK;
 }
 
 /* Function for stopping the webserver */
@@ -863,6 +755,22 @@ bool check_settings_and_update(const cJSON * const root, char **redirect_url)
         cJSON * item = cJSON_GetObjectItem(root, setting->rest_name);
         if (!item) continue;
 
+        // Reject the entire settings request before any NVS writes if its ASIC
+        // values fail the same finite-safe envelope used by the power task.
+        // Check valuedouble first, not cJSON's truncated/saturated valueint.
+        if (key == NVS_CONFIG_ASIC_FREQUENCY &&
+            (!cJSON_IsNumber(item) || !http_asic_frequency_valid(item->valuedouble))) {
+            ESP_LOGW(TAG, "Invalid ASIC frequency requested (50–800 MHz)");
+            result = false;
+            continue;
+        }
+        if (key == NVS_CONFIG_ASIC_VOLTAGE &&
+            (!cJSON_IsNumber(item) || !http_asic_voltage_valid(item->valuedouble))) {
+            ESP_LOGW(TAG, "Invalid ASIC voltage requested (700–1600 integer mV)");
+            result = false;
+            continue;
+        }
+
         switch (setting->type) {
             case TYPE_STR: {
                 if (!cJSON_IsString(item)) {
@@ -1054,27 +962,9 @@ static esp_err_t PATCH_update_settings(httpd_req_t * req)
         return ESP_OK;
     }
 
-    int total_len = req->content_len;
-    int cur_len = 0;
-    char * buf = ((rest_server_context_t *) (req->user_ctx))->scratch;
-    int received = 0;
-    if (total_len >= SCRATCH_BUFSIZE) {
-        /* Respond with 500 Internal Server Error */
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "content too long");
-        return ESP_OK;
-    }
-    while (cur_len < total_len) {
-        received = httpd_req_recv(req, buf + cur_len, total_len);
-        if (received <= 0) {
-            /* Respond with 500 Internal Server Error */
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to post control value");
-            return ESP_OK;
-        }
-        cur_len += received;
-    }
-    buf[total_len] = '\0';
-
-    cJSON * root = cJSON_Parse(buf);
+    char *buf = ((rest_server_context_t *)(req->user_ctx))->scratch;
+    if (HTTP_read_json_body(req,buf,SCRATCH_BUFSIZE)!=ESP_OK) return ESP_FAIL;
+    cJSON *root = cJSON_ParseWithOpts(buf,NULL,true);
     if (root == NULL) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
         return ESP_OK;
@@ -1248,28 +1138,14 @@ static esp_err_t PUT_system_pool(httpd_req_t *req)
         return ESP_OK;
     }
 
-    const char *last_slash = strrchr(req->uri, '/');
-    if (!last_slash) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing pool index");
-    }
-    int idx = atoi(last_slash + 1);
+    int idx = http_pool_index(req->uri, MAX_POOLS);
     if (idx < 0 || idx >= MAX_POOLS) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid pool index");
     }
 
-    int total_len = req->content_len;
-    if (total_len <= 0 || total_len >= SCRATCH_BUFSIZE) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid request length");
-    }
-
     char *buf = ((rest_server_context_t *)(req->user_ctx))->scratch;
-    int received = httpd_req_recv(req, buf, total_len);
-    if (received <= 0) {
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive request data");
-    }
-    buf[received] = '\0';
-
-    cJSON *root = cJSON_Parse(buf);
+    if (HTTP_read_json_body(req,buf,SCRATCH_BUFSIZE)!=ESP_OK) return ESP_FAIL;
+    cJSON *root = cJSON_ParseWithOpts(buf,NULL,true);
     if (!root) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
     }
@@ -1303,11 +1179,7 @@ static esp_err_t DELETE_system_pool(httpd_req_t *req)
         return ESP_OK;
     }
 
-    const char *last_slash = strrchr(req->uri, '/');
-    if (!last_slash) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing pool index");
-    }
-    int idx = atoi(last_slash + 1);
+    int idx = http_pool_index(req->uri, MAX_POOLS);
     if (idx < 0 || idx >= MAX_POOLS) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid pool index");
     }
@@ -1431,6 +1303,11 @@ static esp_err_t POST_system_boot(httpd_req_t *req)
     if (is_network_allowed(req) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
     }
+    if (!input_ota_unlocked()) {
+        HTTP_send_json_error(req,"403 Forbidden","Press BOOT briefly, then retry within 120 seconds.");
+        return ESP_FAIL;
+    }
+
 
     // Set CORS headers
     if (set_cors_headers(req) != ESP_OK) {
@@ -1438,25 +1315,9 @@ static esp_err_t POST_system_boot(httpd_req_t *req)
         return ESP_OK;
     }
 
-    size_t total_len = req->content_len;
-    if (total_len == 0) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty request body");
-    }
-
-    char *buf = malloc(total_len + 1);
-    if (!buf) {
-        return httpd_resp_send_500(req);
-    }
-
-    int ret = httpd_req_recv(req, buf, total_len);
-    if (ret <= 0) {
-        free(buf);
-        return httpd_resp_send_500(req);
-    }
-    buf[ret] = '\0';
-
-    cJSON *root = cJSON_Parse(buf);
-    free(buf);
+    char buf[256];
+    if (HTTP_read_json_body(req,buf,sizeof(buf))!=ESP_OK) return ESP_FAIL;
+    cJSON *root = cJSON_ParseWithOpts(buf,NULL,true);
     if (!root) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
     }
@@ -1662,9 +1523,17 @@ esp_err_t POST_WWW_update(httpd_req_t * req)
     if (is_network_allowed(req) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
     }
+    if (!input_ota_unlocked()) {
+        HTTP_send_json_error(req,"403 Forbidden","Press BOOT briefly, then retry within 120 seconds.");
+        return ESP_FAIL;
+    }
+
 
     wifi_mode_t mode;
-    esp_wifi_get_mode(&mode);
+    if (esp_wifi_get_mode(&mode) != ESP_OK) {
+        HTTP_send_json_error(req, "503 Service Unavailable", "Wi-Fi mode unavailable");
+        return ESP_FAIL;
+    }
     if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA)
     {
         HTTP_send_json_error(req, "500 Internal Server Error", "Not allowed in AP mode");
@@ -1748,9 +1617,17 @@ esp_err_t POST_OTA_update(httpd_req_t * req)
     if (is_network_allowed(req) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
     }
+    if (!input_ota_unlocked()) {
+        HTTP_send_json_error(req,"403 Forbidden","Press BOOT briefly, then retry within 120 seconds.");
+        return ESP_FAIL;
+    }
+
 
     wifi_mode_t mode;
-    esp_wifi_get_mode(&mode);
+    if (esp_wifi_get_mode(&mode) != ESP_OK) {
+        HTTP_send_json_error(req, "503 Service Unavailable", "Wi-Fi mode unavailable");
+        return ESP_FAIL;
+    }
     if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA)
     {
         HTTP_send_json_error(req, "500 Internal Server Error", "Not allowed in AP mode");
@@ -2141,7 +2018,7 @@ esp_err_t start_rest_server(GlobalState * global_state)
 
     // Start the DNS server that will redirect all queries to the softAP IP
     dns_server_config_t dns_config = DNS_SERVER_CONFIG_SINGLE("*" /* all A queries */, "WIFI_AP_DEF" /* softAP netif ID */);
-    start_dns_server(&dns_config);
+    if (!start_dns_server(&dns_config)) ESP_LOGE(TAG, "Captive DNS initialization failed");
 
     return ESP_OK;
 err_start:

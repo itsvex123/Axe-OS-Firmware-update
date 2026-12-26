@@ -177,6 +177,8 @@
       @if (settingsUnlocked) {
         <button (click)="toggleOverclockMode(false)"
         class="btn btn-danger" appTooltip="Return to safe preset values only">Disable Overclock Mode</button>
+      } @else {
+        <button type="button" class="btn btn-secondary" (click)="toggleOverclockMode(true)">Enable Overclock Controls</button>
       }
     </div>
   </form>

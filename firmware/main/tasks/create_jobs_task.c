@@ -20,6 +20,7 @@
 #include "stratum_v1_task.h"
 #include "mining_target.h"
 #include "utils.h"
+#include "share_sender.h"
 
 static const char *TAG = "create_jobs_task";
 
@@ -63,6 +64,9 @@ void create_jobs_task(void *pvParameters)
     bool target_ready = false;
     uint8_t v1_target[32];
     double v2_diff = 0;
+    uint32_t observed_generation = 0;
+    bool have_generation = false;
+    bool standard_reset_pending = false;
     bool have_mask = false; uint32_t applied_mask = 0;
     int timeout_ms = 0;
     fresh_work_stats timing = {0};
@@ -76,6 +80,15 @@ void create_jobs_task(void *pvParameters)
             // notification reissues in the same live V1 session avoids handing
             // the ASIC the same extranonce2 again when a template is repeated.
             // Other widths retain the previous overflow/reset behavior.
+            bool preserve_standard = false;
+            if (current && current->kind == WORK_V2_STANDARD && incoming->kind == WORK_V2_STANDARD && sent_standard) {
+                const sv2_job_t *a = current->data, *b = incoming->data;
+                preserve_standard = a->context.generation == b->context.generation &&
+                    a->version == b->version && a->ntime == b->ntime && a->nbits == b->nbits &&
+                    memcmp(a->merkle_root, b->merkle_root, sizeof(a->merkle_root)) == 0 &&
+                    memcmp(a->prev_hash, b->prev_hash, sizeof(a->prev_hash)) == 0;
+            }
+            if (!preserve_standard) standard_reset_pending = false;
             bool preserve_en2 = current && current->kind == WORK_V1 && incoming->kind == WORK_V1 &&
                 ((mining_notify *)current->data)->extranonce_2_len > 0 &&
                 ((mining_notify *)incoming->data)->extranonce_2_len == ((mining_notify *)current->data)->extranonce_2_len &&
@@ -87,12 +100,34 @@ void create_jobs_task(void *pvParameters)
                 preserve_en2 = sv2_extended_search_matches(current->data, incoming->data);
             work_item_free(current); current = incoming;
             if (!preserve_en2) { extranonce = 0; exhausted = false; }
-            diagnostic_pending = true; sent_standard = false; target_ready = false;
+            diagnostic_pending = true; sent_standard = preserve_standard;
+            if (preserve_standard) exhausted = true;
+            target_ready = false;
         }
         timeout_ms = ASIC_get_asic_job_frequency_ms(GLOBAL_STATE);
         if (!current) continue;
         if (!work_matches(GLOBAL_STATE, current)) { work_item_free(current); current = NULL; continue; }
-        if (!GLOBAL_STATE->ASIC_initalized) continue;
+        if (!GLOBAL_STATE->ASIC_initalized) { have_mask = false; continue; }
+        uint32_t generation = atomic_load_explicit(&GLOBAL_STATE->asic_init_generation, memory_order_acquire);
+        if (!have_generation || observed_generation != generation) {
+            have_generation = true;
+            observed_generation = generation;
+            have_mask = false;
+            // No known unused Standard-header search space remains after
+            // reset. Reconnect only the exact idle epoch and wait for a fresh
+            // channel job; never replay a successfully dispatched header.
+            // V1/Extended retain the extranonce cursor and exhaustion state.
+            if (current->kind == WORK_V2_STANDARD && sent_standard)
+                standard_reset_pending = true;
+        }
+        if (standard_reset_pending) {
+            const sv2_job_t *job = current->data;
+            if (share_sender_request_fresh_standard(GLOBAL_STATE, job->context.generation)) {
+                work_item_free(current); current = NULL;
+                standard_reset_pending = false;
+            }
+            continue;
+        }
         if (!target_ready) {
             if (current->kind == WORK_V1) {
                 if (!mining_target_from_difficulty(((mining_notify *)current->data)->pool_difficulty, v1_target)) {
@@ -110,7 +145,8 @@ void create_jobs_task(void *pvParameters)
             current->kind == WORK_V2_STANDARD ? ((sv2_job_t *)current->data)->context.version_mask :
             ((sv2_ext_job_t *)current->data)->context.version_mask;
         if (!have_mask || mask != applied_mask || GLOBAL_STATE->new_stratum_version_rolling_msg) {
-            ASIC_set_version_mask(GLOBAL_STATE, mask); applied_mask = mask; have_mask = true;
+            if (!ASIC_set_version_mask(GLOBAL_STATE, mask)) { have_mask = false; continue; }
+            applied_mask = mask; have_mask = true;
             GLOBAL_STATE->new_stratum_version_rolling_msg = false;
         }
         timeout_ms = ASIC_get_asic_job_frequency_for_mask_ms(GLOBAL_STATE, mask);

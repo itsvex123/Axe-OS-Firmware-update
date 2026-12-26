@@ -26,13 +26,13 @@ typedef struct {bool hardware_fault,power_fault,mining_paused,pools_unavailable,
 struct GlobalState {PowerManagementModule POWER_MANAGEMENT_MODULE;SystemModule SYSTEM_MODULE;
 struct {bool is_finished,is_active;} SELF_TEST_MODULE;
 struct {bool EMC2101,EMC2103,TMP1075,TPS546,emc_internal_temp;struct {struct {float small_core_count,default_frequency_mhz;uint16_t default_voltage_mv;} asic;int asic_count;} family;} DEVICE_CONFIG;bool ASIC_initalized;};
+static GlobalState *test_state;
 static int tick,mode,events,cooling_reads;static char order[64];static float freq;static uint16_t mv;static bool overheat;
 static uint16_t nvs_config_get_u16(int n){return n==NVS_CONFIG_ASIC_VOLTAGE?mv:100;}
 static float nvs_config_get_float(int n){(void)n;return freq;}
 static bool nvs_config_get_bool(int n){return n==NVS_CONFIG_OVERHEAT_MODE?overheat:false;}
-static void nvs_config_set_u16(int n,uint16_t v){if(n==NVS_CONFIG_ASIC_VOLTAGE)mv=v;}
-static void nvs_config_set_float(int n,float f){(void)n;freq=f;}
-static void nvs_config_set_bool(int n,bool v){if(n==NVS_CONFIG_OVERHEAT_MODE)overheat=v;}
+static bool nvs_config_save_recovery_settings(uint16_t v,float f){if(mode==8)return false;mv=v;freq=f;return true;}
+static bool nvs_config_save_overheat_mode(bool v){assert(test_state->SYSTEM_MODULE.overheat_mode);if(mode==9&&v)return false;if(mode==10&&!v)return false;overheat=v;return true;}
 static void ASIC_set_frequency(GlobalState*g){order[events++]='F';g->POWER_MANAGEMENT_MODULE.actual_frequency=g->POWER_MANAGEMENT_MODULE.frequency_value;}
 static void ASIC_set_nonce_space(GlobalState*g){(void)g;}
 static void SYSTEM_checkpoint_mining_stats(GlobalState*g){assert(!g->ASIC_initalized);}
@@ -68,20 +68,27 @@ static float Power_get_input_voltage(GlobalState*g){
   if(tick==6){assert(!g->ASIC_initalized);g->SYSTEM_MODULE.mining_paused=false;freq=675;mv=1250;}
   if(tick==7){assert(g->ASIC_initalized&&g->POWER_MANAGEMENT_MODULE.frequency_value==675);freq=650;mv=1200;events=0;}
   if(tick==8){assert(g->POWER_MANAGEMENT_MODULE.frequency_value==650);assert(events==2&&order[0]=='F'&&order[1]=='V');}
- }else if(tick==3){if(mode==1)assert(g->SYSTEM_MODULE.hardware_fault&&!g->ASIC_initalized);if(mode==2)assert(g->ASIC_initalized&&freq==525&&mv==1100&&!overheat);
+ }else if(tick==3){if(mode==1)assert(g->SYSTEM_MODULE.hardware_fault&&!g->ASIC_initalized);if(mode==2)assert(g->ASIC_initalized&&freq==525&&mv==1100&&!overheat&&!g->SYSTEM_MODULE.overheat_mode);
  if(mode==3)assert(!g->ASIC_initalized&&g->SYSTEM_MODULE.hardware_fault&&freq==625&&mv==1200&&overheat&&cooling_reads==2);
  if(mode==4)assert(g->ASIC_initalized&&freq==525&&mv==1100&&!overheat&&cooling_reads==11);
  if(mode==5)assert(g->ASIC_initalized&&freq==525&&mv==1100&&!overheat&&cooling_reads==9);
  if(mode==6)assert(g->ASIC_initalized&&freq==525&&mv==1100&&!overheat&&cooling_reads==11);
- if(mode==7)assert(g->ASIC_initalized&&freq==625&&mv==1200&&!overheat&&!g->SYSTEM_MODULE.hardware_fault);}
+ if(mode==7)assert(g->ASIC_initalized&&freq==625&&mv==1200&&!overheat&&!g->SYSTEM_MODULE.hardware_fault);
+ if(mode==8)assert(!g->ASIC_initalized&&freq==625&&mv==1200&&overheat&&g->SYSTEM_MODULE.hardware_fault);
+ if(mode==9)assert(!g->ASIC_initalized&&!overheat&&g->SYSTEM_MODULE.hardware_fault&&g->SYSTEM_MODULE.overheat_mode);
+ if(mode==10)assert(!g->ASIC_initalized&&overheat&&g->SYSTEM_MODULE.hardware_fault&&g->SYSTEM_MODULE.overheat_mode);}
  if(tick==8)g->SELF_TEST_MODULE.is_finished=true;return 5200;
 }
 '''
 main=r'''
-int main(void){for(mode=0;mode<8;mode++){GlobalState g={0};tick=events=cooling_reads=0;freq=525;mv=1150;overheat=false;g.ASIC_initalized=true;g.DEVICE_CONFIG.TPS546=true;if(mode==6){g.DEVICE_CONFIG.EMC2101=true;g.DEVICE_CONFIG.emc_internal_temp=true;}g.DEVICE_CONFIG.family.asic.small_core_count=2040;g.DEVICE_CONFIG.family.asic_count=1;POWER_MANAGEMENT_task(&g);assert(tick==8);if(mode==0)assert(!g.SYSTEM_MODULE.hardware_fault&&g.POWER_MANAGEMENT_MODULE.frequency_value==650);}puts("PASS actual power task: manual 525/625/650/675 MHz, 1150/1200/1225/1250 mV, no 55C cap, ordered changes, pause/resume, voltage failure, original overheat recovery, fail-closed missing temperature, consecutive cool samples");}
+int main(void){for(mode=0;mode<11;mode++){GlobalState g={0};test_state=&g;tick=events=cooling_reads=0;freq=525;mv=1150;overheat=false;g.ASIC_initalized=true;g.DEVICE_CONFIG.TPS546=true;if(mode==6){g.DEVICE_CONFIG.EMC2101=true;g.DEVICE_CONFIG.emc_internal_temp=true;}g.DEVICE_CONFIG.family.asic.small_core_count=2040;g.DEVICE_CONFIG.family.asic_count=1;POWER_MANAGEMENT_task(&g);assert(tick==8);if(mode==0)assert(!g.SYSTEM_MODULE.hardware_fault&&g.POWER_MANAGEMENT_MODULE.frequency_value==650);}puts("PASS actual power task: manual 525/625/650/675 MHz, 1150/1200/1225/1250 mV, no 55C cap, ordered changes, pause/resume, voltage failure, original overheat recovery, fail-closed missing temperature, consecutive cool samples, failed recovery persistence keeps ASIC off, immediate runtime overheat guard before storage, failed overheat flag persistence keeps ASIC off");}
 '''
 with tempfile.TemporaryDirectory() as d:
  p=Path(d);(p/'test.c').write_text(prefix+s+main)
  for opt in ['-O0','-O2']:
-  subprocess.run(['gcc',opt,'-std=gnu11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fsanitize=address,undefined','-I'+str(r/'main/tasks'),'-I'+str(r/'main/power'),str(p/'test.c'),'-lm','-o',str(p/'test')],check=True)
+  subprocess.run(['gcc',opt,'-std=gnu11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fsanitize=address,undefined','-no-pie','-I'+str(r/'main/tasks'),'-I'+str(r/'main/power'),str(p/'test.c'),'-lm','-o',str(p/'test')],check=True)
   subprocess.run([str(p/'test')],env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'},check=True)
+
+fan_source=(r/"main/tasks/fan_controller_task.c").read_text()
+assert "if (GLOBAL_STATE->SYSTEM_MODULE.overheat_mode || nvs_config_get_bool(NVS_CONFIG_OVERHEAT_MODE))" in fan_source
+print("PASS fan high guard checks immediate runtime flag before persisted NVS flag")

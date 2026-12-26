@@ -384,87 +384,117 @@ static uint16_t float_2_slinear11(float value)
     return result;
 }
 
-/**
- * @brief Convert a ULINEAR16 value into a float
- * the exponent comes from the VOUT_MODE bits[4..0]
- * stored in twos-complement
- * The mantissa occupies the full 16-bits of the value
- * @param value The ULINEAR16 value to convert
- */
+// VOUT_MODE upper bits must indicate Linear format; bits 4:0 hold a
+// signed exponent. Never interpret an uninitialized byte after a bus error.
+static esp_err_t read_vout_exponent(int *exponent)
+{
+    uint8_t mode = 0;
+    ESP_RETURN_ON_ERROR(smb_read_byte(PMBUS_VOUT_MODE, &mode), TAG, "Could not read VOUT_MODE");
+    if ((mode & 0xe0) != 0) {
+        ESP_LOGE(TAG, "Unsupported VOUT_MODE 0x%02x", mode);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    *exponent = (mode & 0x10) ? (int)(mode & 0x1f) - 32 : (mode & 0x1f);
+    return ESP_OK;
+}
+
+static esp_err_t decode_ulinear16(uint16_t value, float *out)
+{
+    int exponent;
+    ESP_RETURN_ON_ERROR(read_vout_exponent(&exponent), TAG, "Could not decode VOUT");
+    *out = ldexpf((float)value, exponent);
+    return ESP_OK;
+}
+
+// Only diagnostic logs use this wrapper. Control and freshness paths check
+// decode status explicitly; diagnostics display NaN instead of a fake voltage.
 static float ulinear16_2_float(uint16_t value)
 {
-    uint8_t voutmode;
-    int exponent;
-    float result;
-
-    smb_read_byte(PMBUS_VOUT_MODE, &voutmode);
-
-    if (voutmode & 0x10) {
-        // exponent is negative
-        exponent = -1 * ((~voutmode & 0x1F) + 1);
-    } else {
-        exponent = (voutmode & 0x1F);
-    }
-    result = (value * powf(2.0, exponent));
+    float result = NAN;
+    (void)decode_ulinear16(value, &result);
     return result;
 }
 
-/**
- * @brief Convert a float value into a ULINEAR16
- * the exponent comes from the VOUT_MODE bits[4..0]
- * stored in twos-complement
- * The mantissa occupies the full 16-bits of the result
- * @param value The float value to convert
-*/
-static uint16_t float_2_ulinear16(float value)
+static esp_err_t float_2_ulinear16(float value, uint16_t *out)
 {
-    uint8_t voutmode;
-    float exponent;
-    uint16_t result;
-
-    smb_read_byte(PMBUS_VOUT_MODE, &voutmode);
-    if (voutmode & 0x10) {
-        // exponent is negative
-        exponent = -1 * ((~voutmode & 0x1F) + 1);
-    } else {
-        exponent = (voutmode & 0x1F);
+    int exponent;
+    ESP_RETURN_ON_ERROR(read_vout_exponent(&exponent), TAG, "Could not encode VOUT");
+    const float encoded = ldexpf(value, -exponent);
+    if (!isfinite(encoded) || encoded < 0 || encoded > UINT16_MAX) {
+        ESP_LOGE(TAG, "VOUT value %.3f cannot be represented", value);
+        return ESP_ERR_INVALID_ARG;
     }
+    *out = (uint16_t)encoded; // Preserve original truncation/quantization.
+    return ESP_OK;
+}
 
-    result = (value / powf(2.0, exponent));
+// Verify the register values that establish voltage/current/thermal protections.
+// These checks run only during boot configuration, not during steady-state mining.
+static esp_err_t verify_initial_word(uint8_t reg, uint16_t wanted)
+{
+    uint16_t observed = 0;
+    ESP_RETURN_ON_ERROR(smb_write_word(reg, wanted), TAG, "Failed to write protection register");
+    ESP_RETURN_ON_ERROR(smb_read_word(reg, &observed), TAG, "Failed to read protection register");
+    // Linear11 permits more than one bit representation of the same value.
+    bool linear11 = reg == PMBUS_VIN_ON || reg == PMBUS_VIN_OFF ||
+        reg == PMBUS_VIN_OV_FAULT_LIMIT || reg == PMBUS_VOUT_SCALE_LOOP ||
+        reg == PMBUS_IOUT_OC_WARN_LIMIT || reg == PMBUS_IOUT_OC_FAULT_LIMIT ||
+        reg == PMBUS_OT_WARN_LIMIT || reg == PMBUS_OT_FAULT_LIMIT;
+    if (observed != wanted && (!linear11 || slinear11_2_float(observed) != slinear11_2_float(wanted))) {
+        ESP_LOGE(TAG, "Reg 0x%02X readback mismatch: expected 0x%04X got 0x%04X", reg, wanted, observed);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+static esp_err_t verify_initial_byte(uint8_t reg, uint8_t wanted)
+{
+    uint8_t observed = 0;
+    ESP_RETURN_ON_ERROR(smb_write_byte(reg, wanted), TAG, "Failed to write protection register");
+    ESP_RETURN_ON_ERROR(smb_read_byte(reg, &observed), TAG, "Failed to read protection register");
+    if (observed != wanted) {
+        ESP_LOGE(TAG, "Reg 0x%02X readback mismatch: expected 0x%02X got 0x%02X", reg, wanted, observed);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
 
-    return result;
+static esp_err_t verify_initial_ulinear16(uint8_t reg, float wanted)
+{
+    uint16_t encoded;
+    ESP_RETURN_ON_ERROR(float_2_ulinear16(wanted, &encoded), TAG, "Invalid voltage encoding");
+    return verify_initial_word(reg, encoded);
 }
 
 static esp_err_t TPS546_write_vout_limit_ratios(float vout_command)
 {
     ESP_LOGI(TAG, "Setting VOUT_OV_FAULT_LIMIT: %.2fx (%.2fV)", TPS546_INIT_VOUT_OV_FAULT_LIMIT,
              vout_command * TPS546_INIT_VOUT_OV_FAULT_LIMIT);
-    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_VOUT_OV_FAULT_LIMIT, float_2_ulinear16(TPS546_INIT_VOUT_OV_FAULT_LIMIT)),
+    ESP_RETURN_ON_ERROR(verify_initial_ulinear16(PMBUS_VOUT_OV_FAULT_LIMIT, TPS546_INIT_VOUT_OV_FAULT_LIMIT),
                         TAG, "Failed to write VOUT_OV_FAULT_LIMIT");
 
     ESP_LOGI(TAG, "Setting VOUT_OV_WARN_LIMIT: %.2fx (%.2fV)", TPS546_INIT_VOUT_OV_WARN_LIMIT,
              vout_command * TPS546_INIT_VOUT_OV_WARN_LIMIT);
-    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_VOUT_OV_WARN_LIMIT, float_2_ulinear16(TPS546_INIT_VOUT_OV_WARN_LIMIT)),
+    ESP_RETURN_ON_ERROR(verify_initial_ulinear16(PMBUS_VOUT_OV_WARN_LIMIT, TPS546_INIT_VOUT_OV_WARN_LIMIT),
                         TAG, "Failed to write VOUT_OV_WARN_LIMIT");
 
     ESP_LOGI(TAG, "Setting VOUT_MARGIN_HIGH: %.2fx (%.2fV)", TPS546_INIT_VOUT_MARGIN_HIGH,
              vout_command * TPS546_INIT_VOUT_MARGIN_HIGH);
-    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_VOUT_MARGIN_HIGH, float_2_ulinear16(TPS546_INIT_VOUT_MARGIN_HIGH)),
+    ESP_RETURN_ON_ERROR(verify_initial_ulinear16(PMBUS_VOUT_MARGIN_HIGH, TPS546_INIT_VOUT_MARGIN_HIGH),
                         TAG, "Failed to write VOUT_MARGIN_HIGH");
 
     ESP_LOGI(TAG, "Setting VOUT_MARGIN_LOW: %.2fx (%.2fV)", TPS546_INIT_VOUT_MARGIN_LOW,
              vout_command * TPS546_INIT_VOUT_MARGIN_LOW);
-    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_VOUT_MARGIN_LOW, float_2_ulinear16(TPS546_INIT_VOUT_MARGIN_LOW)),
+    ESP_RETURN_ON_ERROR(verify_initial_ulinear16(PMBUS_VOUT_MARGIN_LOW, TPS546_INIT_VOUT_MARGIN_LOW),
                         TAG, "Failed to write VOUT_MARGIN_LOW");
 
     ESP_LOGI(TAG, "Setting VOUT_UV_WARN_LIMIT: %.2fx (%.2fV)", TPS546_INIT_VOUT_UV_WARN_LIMIT,
              vout_command * TPS546_INIT_VOUT_UV_WARN_LIMIT);
-    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_VOUT_UV_WARN_LIMIT, float_2_ulinear16(TPS546_INIT_VOUT_UV_WARN_LIMIT)),
+    ESP_RETURN_ON_ERROR(verify_initial_ulinear16(PMBUS_VOUT_UV_WARN_LIMIT, TPS546_INIT_VOUT_UV_WARN_LIMIT),
                         TAG, "Failed to write VOUT_UV_WARN_LIMIT");
 
     ESP_LOGI(TAG, "Setting VOUT_UV_FAULT_LIMIT: %.2fx (%.2fV)", TPS546_INIT_VOUT_UV_FAULT_LIMIT,
              vout_command * TPS546_INIT_VOUT_UV_FAULT_LIMIT);
-    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_VOUT_UV_FAULT_LIMIT, float_2_ulinear16(TPS546_INIT_VOUT_UV_FAULT_LIMIT)),
+    ESP_RETURN_ON_ERROR(verify_initial_ulinear16(PMBUS_VOUT_UV_FAULT_LIMIT, TPS546_INIT_VOUT_UV_FAULT_LIMIT),
                         TAG, "Failed to write VOUT_UV_FAULT_LIMIT");
 
     return ESP_OK;
@@ -535,12 +565,12 @@ esp_err_t TPS546_init(TPS546_CONFIG config)
     //write operation register to turn off power
     u8_value = OPERATION_OFF;
     ESP_LOGI(TAG, "Power config-OPERATION: %02X", u8_value);
-    smb_write_byte(PMBUS_OPERATION, u8_value);
+    ESP_RETURN_ON_ERROR(verify_initial_byte(PMBUS_OPERATION, u8_value), TAG, "Could not disable regulator");
 
     /* Make sure power is turned off until commanded */
     u8_value = (ON_OFF_CONFIG_DELAY | ON_OFF_CONFIG_POLARITY | ON_OFF_CONFIG_CP | ON_OFF_CONFIG_CMD | ON_OFF_CONFIG_PU);
     ESP_LOGI(TAG, "Power config-ON_OFF_CONFIG: %02X", u8_value);
-    smb_write_byte(PMBUS_ON_OFF_CONFIG, u8_value);
+    ESP_RETURN_ON_ERROR(verify_initial_byte(PMBUS_ON_OFF_CONFIG, u8_value), TAG, "Could not verify ON_OFF_CONFIG");
 
     /* Read version number and see if it matches */
     TPS546_read_mfr_info(read_mfr_revision);
@@ -550,9 +580,9 @@ esp_err_t TPS546_init(TPS546_CONFIG config)
     // ESP_LOGI(TAG, "--------------------------------");
     // ESP_LOGI(TAG, "Config version mismatch, writing new config values");
     ESP_LOGI(TAG, "Writing new config values");
-    smb_read_byte(PMBUS_VOUT_MODE, &voutmode);
+    ESP_RETURN_ON_ERROR(smb_read_byte(PMBUS_VOUT_MODE, &voutmode), TAG, "Could not read VOUT_MODE");
     ESP_LOGI(TAG, "VOUT_MODE: %02x", voutmode);
-    TPS546_write_entire_config();
+    ESP_RETURN_ON_ERROR(TPS546_write_entire_config(), TAG, "Could not configure regulator protections");
     //}
 
     // /* Show temperature */
@@ -625,9 +655,9 @@ esp_err_t TPS546_init(TPS546_CONFIG config)
 
 
     ESP_LOGI(TAG, "Clearing faults");
-    TPS546_clear_faults();
+    ESP_RETURN_ON_ERROR(TPS546_clear_faults(), TAG, "Could not clear regulator faults");
 
-    smb_read_word(PMBUS_STATUS_WORD, &u16_value);
+    ESP_RETURN_ON_ERROR(smb_read_word(PMBUS_STATUS_WORD, &u16_value), TAG, "Could not read regulator status");
     ESP_LOGI(TAG, "read STATUS_WORD: %04x", u16_value);
 
     return ESP_OK;
@@ -676,7 +706,7 @@ void TPS546_read_mfr_info(uint8_t *read_mfr_revision)
 /**
  * @brief Set all the relevant config registers for normal operation 
 */
-void TPS546_write_entire_config(void)
+esp_err_t TPS546_write_entire_config(void)
 {
     
     ESP_LOGI(TAG, "---Writing new config values to TPS546---");
@@ -685,26 +715,26 @@ void TPS546_write_entire_config(void)
     //u8_value = (ON_OFF_CONFIG_DELAY | ON_OFF_CONFIG_POLARITY | ON_OFF_CONFIG_CP | ON_OFF_CONFIG_CMD | ON_OFF_CONFIG_PU);
     uint8_t u8_value = (ON_OFF_CONFIG_DELAY | ON_OFF_CONFIG_POLARITY | ON_OFF_CONFIG_CMD | ON_OFF_CONFIG_PU);
     ESP_LOGI(TAG, "Setting ON_OFF_CONFIG: %02X", u8_value);
-    smb_write_byte(PMBUS_ON_OFF_CONFIG, u8_value);
+    ESP_RETURN_ON_ERROR(verify_initial_byte(PMBUS_ON_OFF_CONFIG, u8_value), TAG, "Could not configure PMBUS_ON_OFF_CONFIG");
 
 
     // STACK_CONFIG
     ESP_LOGI(TAG, "Setting STACK_CONFIG: %04X", tps546_config.TPS546_INIT_STACK_CONFIG);
-    smb_write_word(PMBUS_STACK_CONFIG, tps546_config.TPS546_INIT_STACK_CONFIG);
+    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_STACK_CONFIG, tps546_config.TPS546_INIT_STACK_CONFIG), TAG, "Could not configure PMBUS_STACK_CONFIG");
 
     // SYNC_CONFIG
     ESP_LOGI(TAG, "Setting SYNC_CONFIG: %02X", tps546_config.TPS546_INIT_SYNC_CONFIG);
-    smb_write_byte(PMBUS_SYNC_CONFIG, tps546_config.TPS546_INIT_SYNC_CONFIG);
+    ESP_RETURN_ON_ERROR(smb_write_byte(PMBUS_SYNC_CONFIG, tps546_config.TPS546_INIT_SYNC_CONFIG), TAG, "Could not configure PMBUS_SYNC_CONFIG");
 
 
     /* Phase */
     ESP_LOGI(TAG, "Setting PHASE: %02X", tps546_config.TPS546_INIT_PHASE);
-    smb_write_byte(PMBUS_PHASE, tps546_config.TPS546_INIT_PHASE);
+    ESP_RETURN_ON_ERROR(smb_write_byte(PMBUS_PHASE, tps546_config.TPS546_INIT_PHASE), TAG, "Could not configure PMBUS_PHASE");
 
     /* Switch frequency */
     uint16_t freq = tps546_config.TPS546_INIT_FREQUENCY ? tps546_config.TPS546_INIT_FREQUENCY : TPS546_DEFAULT_FREQUENCY;
     ESP_LOGI(TAG, "Setting FREQUENCY: %dKHz", freq);
-    smb_write_word(PMBUS_FREQUENCY_SWITCH, int_2_slinear11(freq));
+    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_FREQUENCY_SWITCH, int_2_slinear11(freq)), TAG, "Could not configure PMBUS_FREQUENCY_SWITCH");
 
     if(tps546_config.TPS546_INIT_COMPENSATION_CONFIG[0] != 0 &&
        tps546_config.TPS546_INIT_COMPENSATION_CONFIG[1] != 0 &&
@@ -730,6 +760,7 @@ void TPS546_write_entire_config(void)
             if (smb_read_word(PMBUS_STATUS_WORD, &status_word) == ESP_OK) {
                 ESP_LOGE(TAG, "COMPENSATION_CONFIG write failed; STATUS_WORD=%04X", status_word);
             }
+            return comp_err;
         } else {
             ESP_LOGI(TAG, "COMPENSATION_CONFIG write accepted");
         }
@@ -741,72 +772,70 @@ void TPS546_write_entire_config(void)
     //deal with the UV_WARN_LIMIT bug
     if (tps546_config.TPS546_INIT_VIN_UV_WARN_LIMIT > 0) {
         ESP_LOGI(TAG, "Setting VIN_UV_WARN_LIMIT: %.2f", tps546_config.TPS546_INIT_VIN_UV_WARN_LIMIT);
-        smb_write_word(PMBUS_VIN_UV_WARN_LIMIT, float_2_slinear11(tps546_config.TPS546_INIT_VIN_UV_WARN_LIMIT));
+        ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_VIN_UV_WARN_LIMIT, float_2_slinear11(tps546_config.TPS546_INIT_VIN_UV_WARN_LIMIT)), TAG, "Could not configure PMBUS_VIN_UV_WARN_LIMIT");
     }
 
     ESP_LOGI(TAG, "Setting VIN_ON: %.2fV", tps546_config.TPS546_INIT_VIN_ON);
-    smb_write_word(PMBUS_VIN_ON, float_2_slinear11(tps546_config.TPS546_INIT_VIN_ON));
+    ESP_RETURN_ON_ERROR(verify_initial_word(PMBUS_VIN_ON, float_2_slinear11(tps546_config.TPS546_INIT_VIN_ON)), TAG, "Could not configure PMBUS_VIN_ON");
 
     ESP_LOGI(TAG, "Setting VIN_OFF: %.2fV", tps546_config.TPS546_INIT_VIN_OFF);
-    smb_write_word(PMBUS_VIN_OFF, float_2_slinear11(tps546_config.TPS546_INIT_VIN_OFF));
+    ESP_RETURN_ON_ERROR(verify_initial_word(PMBUS_VIN_OFF, float_2_slinear11(tps546_config.TPS546_INIT_VIN_OFF)), TAG, "Could not configure PMBUS_VIN_OFF");
 
     ESP_LOGI(TAG, "Setting VIN_OV_FAULT_LIMIT: %.2fV", tps546_config.TPS546_INIT_VIN_OV_FAULT_LIMIT);
-    smb_write_word(PMBUS_VIN_OV_FAULT_LIMIT, float_2_slinear11(tps546_config.TPS546_INIT_VIN_OV_FAULT_LIMIT));
+    ESP_RETURN_ON_ERROR(verify_initial_word(PMBUS_VIN_OV_FAULT_LIMIT, float_2_slinear11(tps546_config.TPS546_INIT_VIN_OV_FAULT_LIMIT)), TAG, "Could not configure PMBUS_VIN_OV_FAULT_LIMIT");
 
     ESP_LOGI(TAG, "Setting VIN_OV_FAULT_RESPONSE: %02X", TPS546_INIT_VIN_OV_FAULT_RESPONSE);
-    smb_write_byte(PMBUS_VIN_OV_FAULT_RESPONSE, TPS546_INIT_VIN_OV_FAULT_RESPONSE);
+    ESP_RETURN_ON_ERROR(verify_initial_byte(PMBUS_VIN_OV_FAULT_RESPONSE, TPS546_INIT_VIN_OV_FAULT_RESPONSE), TAG, "Could not configure PMBUS_VIN_OV_FAULT_RESPONSE");
 
     /* vout voltage */
     ESP_LOGI(TAG, "Setting VOUT SCALE: %.2f", tps546_config.TPS546_INIT_SCALE_LOOP);
-    smb_write_word(PMBUS_VOUT_SCALE_LOOP, float_2_slinear11(tps546_config.TPS546_INIT_SCALE_LOOP));
+    ESP_RETURN_ON_ERROR(verify_initial_word(PMBUS_VOUT_SCALE_LOOP, float_2_slinear11(tps546_config.TPS546_INIT_SCALE_LOOP)), TAG, "Could not configure PMBUS_VOUT_SCALE_LOOP");
 
     ESP_LOGI(TAG, "Setting VOUT_COMMAND: %.2fV", tps546_config.TPS546_INIT_VOUT_COMMAND);
-    smb_write_word(PMBUS_VOUT_COMMAND, float_2_ulinear16(tps546_config.TPS546_INIT_VOUT_COMMAND));
+    ESP_RETURN_ON_ERROR(verify_initial_ulinear16(PMBUS_VOUT_COMMAND, tps546_config.TPS546_INIT_VOUT_COMMAND), TAG, "Could not configure PMBUS_VOUT_COMMAND");
 
     ESP_LOGI(TAG, "Setting VOUT_MAX: %.2fV", tps546_config.TPS546_INIT_VOUT_MAX);
-    smb_write_word(PMBUS_VOUT_MAX, float_2_ulinear16(tps546_config.TPS546_INIT_VOUT_MAX));
+    ESP_RETURN_ON_ERROR(verify_initial_ulinear16(PMBUS_VOUT_MAX, tps546_config.TPS546_INIT_VOUT_MAX), TAG, "Could not configure PMBUS_VOUT_MAX");
 
     ESP_LOGI(TAG, "Setting VOUT_MIN: %.2fV", tps546_config.TPS546_INIT_VOUT_MIN);
-    smb_write_word(PMBUS_VOUT_MIN, float_2_ulinear16(tps546_config.TPS546_INIT_VOUT_MIN));
+    ESP_RETURN_ON_ERROR(verify_initial_ulinear16(PMBUS_VOUT_MIN, tps546_config.TPS546_INIT_VOUT_MIN), TAG, "Could not configure PMBUS_VOUT_MIN");
 
-    if (TPS546_write_vout_limit_ratios(tps546_config.TPS546_INIT_VOUT_COMMAND) != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to write VOUT limit ratios");
-    }
+    ESP_RETURN_ON_ERROR(TPS546_write_vout_limit_ratios(tps546_config.TPS546_INIT_VOUT_COMMAND), TAG, "Failed to write VOUT limit ratios");
 
     /* iout current */
     ESP_LOGI(TAG, "----- IOUT");
     ESP_LOGI(TAG, "Setting IOUT_OC_WARN_LIMIT: %.2fA", tps546_config.TPS546_INIT_IOUT_OC_WARN_LIMIT);
-    smb_write_word(PMBUS_IOUT_OC_WARN_LIMIT, float_2_slinear11(tps546_config.TPS546_INIT_IOUT_OC_WARN_LIMIT));
+    ESP_RETURN_ON_ERROR(verify_initial_word(PMBUS_IOUT_OC_WARN_LIMIT, float_2_slinear11(tps546_config.TPS546_INIT_IOUT_OC_WARN_LIMIT)), TAG, "Could not configure PMBUS_IOUT_OC_WARN_LIMIT");
 
     ESP_LOGI(TAG, "Setting IOUT_OC_FAULT_LIMIT: %.2fA", tps546_config.TPS546_INIT_IOUT_OC_FAULT_LIMIT);
-    smb_write_word(PMBUS_IOUT_OC_FAULT_LIMIT, float_2_slinear11(tps546_config.TPS546_INIT_IOUT_OC_FAULT_LIMIT));
+    ESP_RETURN_ON_ERROR(verify_initial_word(PMBUS_IOUT_OC_FAULT_LIMIT, float_2_slinear11(tps546_config.TPS546_INIT_IOUT_OC_FAULT_LIMIT)), TAG, "Could not configure PMBUS_IOUT_OC_FAULT_LIMIT");
 
     ESP_LOGI(TAG, "Setting IOUT_OC_FAULT_RESPONSE: %02x", TPS546_INIT_IOUT_OC_FAULT_RESPONSE);
-    smb_write_byte(PMBUS_IOUT_OC_FAULT_RESPONSE, TPS546_INIT_IOUT_OC_FAULT_RESPONSE);
+    ESP_RETURN_ON_ERROR(verify_initial_byte(PMBUS_IOUT_OC_FAULT_RESPONSE, TPS546_INIT_IOUT_OC_FAULT_RESPONSE), TAG, "Could not configure PMBUS_IOUT_OC_FAULT_RESPONSE");
 
     /* temperature */
     ESP_LOGI(TAG, "----- TEMPERATURE");
     ESP_LOGI(TAG, "Setting OT_WARN_LIMIT: %dC", TPS546_INIT_OT_WARN_LIMIT);
-    smb_write_word(PMBUS_OT_WARN_LIMIT, int_2_slinear11(TPS546_INIT_OT_WARN_LIMIT));
+    ESP_RETURN_ON_ERROR(verify_initial_word(PMBUS_OT_WARN_LIMIT, int_2_slinear11(TPS546_INIT_OT_WARN_LIMIT)), TAG, "Could not configure PMBUS_OT_WARN_LIMIT");
     ESP_LOGI(TAG, "Setting OT_FAULT_LIMIT: %dC", TPS546_INIT_OT_FAULT_LIMIT);
-    smb_write_word(PMBUS_OT_FAULT_LIMIT, int_2_slinear11(TPS546_INIT_OT_FAULT_LIMIT));
+    ESP_RETURN_ON_ERROR(verify_initial_word(PMBUS_OT_FAULT_LIMIT, int_2_slinear11(TPS546_INIT_OT_FAULT_LIMIT)), TAG, "Could not configure PMBUS_OT_FAULT_LIMIT");
     ESP_LOGI(TAG, "Setting OT_FAULT_RESPONSE: %02x", TPS546_INIT_OT_FAULT_RESPONSE);
-    smb_write_byte(PMBUS_OT_FAULT_RESPONSE, TPS546_INIT_OT_FAULT_RESPONSE);
+    ESP_RETURN_ON_ERROR(verify_initial_byte(PMBUS_OT_FAULT_RESPONSE, TPS546_INIT_OT_FAULT_RESPONSE), TAG, "Could not configure PMBUS_OT_FAULT_RESPONSE");
 
     /* timing */
     ESP_LOGI(TAG, "----- TIMING");
     ESP_LOGI(TAG, "Setting TON_DELAY: %dms", TPS546_INIT_TON_DELAY);
-    smb_write_word(PMBUS_TON_DELAY, int_2_slinear11(TPS546_INIT_TON_DELAY));
+    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_TON_DELAY, int_2_slinear11(TPS546_INIT_TON_DELAY)), TAG, "Could not configure PMBUS_TON_DELAY");
     ESP_LOGI(TAG, "Setting TON_RISE: %dms", TPS546_INIT_TON_RISE);
-    smb_write_word(PMBUS_TON_RISE, int_2_slinear11(TPS546_INIT_TON_RISE));
+    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_TON_RISE, int_2_slinear11(TPS546_INIT_TON_RISE)), TAG, "Could not configure PMBUS_TON_RISE");
     ESP_LOGI(TAG, "Setting TON_MAX_FAULT_LIMIT: %dms", TPS546_INIT_TON_MAX_FAULT_LIMIT);
-    smb_write_word(PMBUS_TON_MAX_FAULT_LIMIT, int_2_slinear11(TPS546_INIT_TON_MAX_FAULT_LIMIT));
+    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_TON_MAX_FAULT_LIMIT, int_2_slinear11(TPS546_INIT_TON_MAX_FAULT_LIMIT)), TAG, "Could not configure PMBUS_TON_MAX_FAULT_LIMIT");
     ESP_LOGI(TAG, "Setting TON_MAX_FAULT_RESPONSE: %02x", TPS546_INIT_TON_MAX_FAULT_RESPONSE);
-    smb_write_byte(PMBUS_TON_MAX_FAULT_RESPONSE, TPS546_INIT_TON_MAX_FAULT_RESPONSE);
+    ESP_RETURN_ON_ERROR(smb_write_byte(PMBUS_TON_MAX_FAULT_RESPONSE, TPS546_INIT_TON_MAX_FAULT_RESPONSE), TAG, "Could not configure PMBUS_TON_MAX_FAULT_RESPONSE");
     ESP_LOGI(TAG, "Setting TOFF_DELAY: %dms", TPS546_INIT_TOFF_DELAY);
-    smb_write_word(PMBUS_TOFF_DELAY, int_2_slinear11(TPS546_INIT_TOFF_DELAY));
+    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_TOFF_DELAY, int_2_slinear11(TPS546_INIT_TOFF_DELAY)), TAG, "Could not configure PMBUS_TOFF_DELAY");
     ESP_LOGI(TAG, "Setting TOFF_FALL: %dms", TPS546_INIT_TOFF_FALL);
-    smb_write_word(PMBUS_TOFF_FALL, int_2_slinear11(TPS546_INIT_TOFF_FALL));
+    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_TOFF_FALL, int_2_slinear11(TPS546_INIT_TOFF_FALL)), TAG, "Could not configure PMBUS_TOFF_FALL");
 
     /* Compensation config */
     //ESP_LOGI(TAG, "COMPENSATION");
@@ -814,7 +843,7 @@ void TPS546_write_entire_config(void)
 
     /* configure the bootup behavior regarding pin detect values vs NVM values */
     ESP_LOGI(TAG, "Setting PIN_DETECT_OVERRIDE: %04X", INIT_PIN_DETECT_OVERRIDE);
-    smb_write_word(PMBUS_PIN_DETECT_OVERRIDE, INIT_PIN_DETECT_OVERRIDE);
+    ESP_RETURN_ON_ERROR(smb_write_word(PMBUS_PIN_DETECT_OVERRIDE, INIT_PIN_DETECT_OVERRIDE), TAG, "Could not configure PMBUS_PIN_DETECT_OVERRIDE");
 
     /* TODO write new MFR_REVISION number to reflect these parameters */
     // ESP_LOGI(TAG, "Setting MFR ID");
@@ -833,6 +862,7 @@ void TPS546_write_entire_config(void)
     // ESP_LOGI(TAG, "---Saving new config---");
     // smb_write_byte(PMBUS_STORE_USER_ALL, 0x98);
 
+    return ESP_OK;
 }
 
 int TPS546_get_frequency(void)
@@ -894,43 +924,49 @@ float TPS546_get_vin(void)
     }    
 }
 
+static bool TPS546_read_iout(float *out)
+{
+    uint16_t value = 0;
+    const bool valid = smb_read_word(PMBUS_READ_IOUT, &value) == ESP_OK;
+    if (!valid) ESP_LOGE(TAG, "Could not read Iout");
+    else last_iout = slinear11_2_float(value);
+    *out = last_iout;
+    return valid;
+}
+
+static bool TPS546_read_vout(float *out)
+{
+    uint16_t value = 0;
+    float decoded;
+    const bool valid = smb_read_word(PMBUS_READ_VOUT, &value) == ESP_OK &&
+                       decode_ulinear16(value, &decoded) == ESP_OK;
+    if (!valid) ESP_LOGE(TAG, "Could not read Vout");
+    else last_vout = decoded;
+    *out = last_vout;
+    return valid;
+}
+
 float TPS546_get_iout(void)
 {
-    uint16_t u16_value = 0;
-    float iout;
-
-    /* Get current output (SLINEAR11) */
-    if (smb_read_word(PMBUS_READ_IOUT, &u16_value) != ESP_OK) {
-        ESP_LOGE(TAG, "Could not read Iout");
-        return last_iout;
-    } else {
-        iout = slinear11_2_float(u16_value);
-
-    #ifdef DEBUG_TPS546_MEAS
-        ESP_LOGI(TAG, "Got Iout: %2.3f A", iout);
-    #endif
-        last_iout = iout;
-        return iout;
-    }
+    float value;
+    TPS546_read_iout(&value);
+    return value;
 }
 
 float TPS546_get_vout(void)
 {
-    uint16_t u16_value = 0;
-    float vout;
+    float value;
+    TPS546_read_vout(&value);
+    return value;
+}
 
-    /* Get voltage output (ULINEAR16) */
-    if (smb_read_word(PMBUS_READ_VOUT, &u16_value) != ESP_OK) {
-        ESP_LOGE(TAG, "Could not read Vout");
-        return last_vout;
-    } else {
-        vout = ulinear16_2_float(u16_value);
-    #ifdef DEBUG_TPS546_MEAS
-        ESP_LOGI(TAG, "Got Vout: %2.3f V", vout);
-    #endif
-        last_vout = vout;
-        return vout;
-    }
+bool TPS546_get_output_checked(float *iout, float *vout)
+{
+    // Preserve the two existing bus operations and cached display behavior.
+    // Do not short circuit: both channels must be attempted every poll.
+    const bool iok = TPS546_read_iout(iout);
+    const bool vok = TPS546_read_vout(vout);
+    return iok && vok && isfinite(*iout) && isfinite(*vout) && *iout > 0 && *vout > 0;
 }
 
 esp_err_t TPS546_check_phase_currents(uint8_t phase_count, float minimum_current_a)
@@ -1253,7 +1289,7 @@ esp_err_t TPS546_set_vout(float volts) {
             return ESP_FAIL;
         } else {
             /* set the output voltage */
-            value = float_2_ulinear16(volts);
+            ESP_RETURN_ON_ERROR(float_2_ulinear16(volts, &value), TAG, "Could not encode Vout");
             if (smb_write_word(PMBUS_VOUT_COMMAND, value) != ESP_OK) {
                 ESP_LOGE(TAG, "Could not set Vout to %1.2f V", volts);
                 return ESP_FAIL;
@@ -1433,15 +1469,18 @@ esp_err_t TPS546_snapshot_status(TPS546_StatusSnapshot *s) {
 
     err = smb_read_word(PMBUS_VOUT_COMMAND, &u16);
     if (err != ESP_OK) { return err; }
-    s->vout_command = ulinear16_2_float(u16);
+    err = decode_ulinear16(u16, &s->vout_command);
+    if (err != ESP_OK) { return err; }
 
     err = smb_read_word(PMBUS_VOUT_MIN, &u16);
     if (err != ESP_OK) { return err; }
-    s->vout_min = ulinear16_2_float(u16);
+    err = decode_ulinear16(u16, &s->vout_min);
+    if (err != ESP_OK) { return err; }
 
     err = smb_read_word(PMBUS_VOUT_MAX, &u16);
     if (err != ESP_OK) { return err; }
-    s->vout_max = ulinear16_2_float(u16);
+    err = decode_ulinear16(u16, &s->vout_max);
+    if (err != ESP_OK) { return err; }
 
     err = smb_read_word(PMBUS_VOUT_SCALE_LOOP, &u16);
     if (err != ESP_OK) { return err; }
@@ -1449,7 +1488,8 @@ esp_err_t TPS546_snapshot_status(TPS546_StatusSnapshot *s) {
 
     err = smb_read_word(PMBUS_READ_VOUT, &u16);
     if (err != ESP_OK) { return err; }
-    s->read_vout = ulinear16_2_float(u16);
+    err = decode_ulinear16(u16, &s->read_vout);
+    if (err != ESP_OK) { return err; }
 
     err = smb_read_word(PMBUS_READ_VIN, &u16);
     if (err != ESP_OK) { return err; }

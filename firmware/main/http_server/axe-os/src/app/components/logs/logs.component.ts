@@ -21,6 +21,7 @@ export class LogsComponent implements OnInit, OnDestroy, AfterViewChecked {
   private websocketSubscription?: Subscription;
 
   public stopScroll: boolean = false;
+  private lastScrollHeight = -1;
 
   @ViewChild('scrollContainer') private scrollContainer!: ElementRef;
 
@@ -116,6 +117,7 @@ export class LogsComponent implements OnInit, OnDestroy, AfterViewChecked {
         a.download = 'bitaxe-logs.txt';
         document.body.appendChild(a);
         a.click();
+        a.remove();
         window.URL.revokeObjectURL(url);
         this.toastr.success("Logs downloaded successfully");
         this.loadingLogs = false;
@@ -133,7 +135,11 @@ export class LogsComponent implements OnInit, OnDestroy, AfterViewChecked {
       return;
     }
     if (this.scrollContainer?.nativeElement != null) {
-      this.scrollContainer.nativeElement.scrollTo({ left: 0, top: this.scrollContainer.nativeElement.scrollHeight, behavior: 'smooth' });
+      const el = this.scrollContainer.nativeElement;
+      if (el.scrollHeight !== this.lastScrollHeight) {
+        this.lastScrollHeight = el.scrollHeight;
+        el.scrollTo({ left: 0, top: el.scrollHeight, behavior: 'auto' });
+      }
     }
   }
 

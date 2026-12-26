@@ -12,6 +12,7 @@
 #include "nvs_config.h"
 #include "connect.h"
 #include "efficiency_window.h"
+#include "power.h"
 
 #define DEFAULT_POLL_RATE 1000
 
@@ -197,21 +198,23 @@ void statistics_task(void * pvParameters)
                 !GLOBAL_STATE->SELF_TEST_MODULE.is_active && !sys_module->mining_paused &&
                 !sys_module->hardware_fault && !sys_module->overheat_mode &&
                 !sys_module->pools_unavailable;
-            const bool usable = active && isfinite(sys_module->current_hashrate) && sys_module->current_hashrate > 0 &&
+            float measured_board_watts = 0;
+            const bool fresh_board_watts = Power_get_board_energy_sample(&measured_board_watts);
+            const bool usable = active && fresh_board_watts && isfinite(sys_module->current_hashrate) && sys_module->current_hashrate > 0 &&
                 isfinite(sys_module->error_percentage) && sys_module->error_percentage >= 0 &&
                 sys_module->error_percentage < 100;
             efficiency_sample(&efficiency, currentTime, usable,
                 sys_module->current_hashrate, sys_module->error_percentage,
-                power_management->power, power_management->actual_frequency,
+                measured_board_watts, power_management->actual_frequency,
                 nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE));
             if (currentTime - last_health_ms >= 120000) {
                 double valid_ghs, board_j_per_th;
                 const uint64_t elapsed = currentTime - last_health_ms;
                 last_health_ms = currentTime;
                 ESP_LOGI(TAG, "BM1370 sample active=%d usable=%d GH/s=%.2f HW_pct=%.3f "
-                         "board_W=%.2f ASIC_C=%.1f VR_C=%.1f PLL_MHz=%.2f mV=%d fan_rpm=%u",
+                         "board_W=%.2f board_sample_fresh=%d ASIC_C=%.1f VR_C=%.1f PLL_MHz=%.2f mV=%d fan_rpm=%u",
                          active, usable, sys_module->current_hashrate, sys_module->error_percentage,
-                         power_management->power, power_management->chip_temp_avg, power_management->vr_temp,
+                         power_management->power, fresh_board_watts, power_management->chip_temp_avg, power_management->vr_temp,
                          power_management->actual_frequency, (int)power_management->core_voltage,
                          (unsigned)power_management->fan_rpm);
                 if (efficiency_result(&efficiency, elapsed, &valid_ghs, &board_j_per_th)) {

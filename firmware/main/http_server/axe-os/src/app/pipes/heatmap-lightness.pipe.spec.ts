@@ -21,4 +21,7 @@ describe('HeatmapLightnessPipe', () => {
     const lightness = pipe.transform(100, 0, 1, 1);
     expect(parseFloat(lightness)).toBeGreaterThanOrEqual(0);
   });
+  it('clamps normalized multi-domain extremes before exponentiation', () => {
+    expect(pipe.transform(900, 1500, 1, 4)).toBe('0.900');
+  });
 });

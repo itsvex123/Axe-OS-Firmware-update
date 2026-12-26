@@ -226,13 +226,15 @@ static bool _set_chip_address(uint8_t chip_address)
     return _send_BM1373(TYPE_CMD | GROUP_SINGLE | CMD_SETADDRESS, command, sizeof(command), BM1373_SERIALTX_DEBUG);
 }
 
-void BM1373_set_version_mask(uint32_t version_mask)
+bool BM1373_set_version_mask(uint32_t version_mask)
 {
     uint32_t versions_to_roll = version_mask >> 13;
     uint32_t value = 0x90000000 | (versions_to_roll & 0xFFFF);
     if (!_write_broadcast(BM1372_REGISTER_VERSION_ROLLING, value)) {
         ESP_LOGE(TAG, "Failed to set version mask");
+        return false;
     }
+    return true;
 }
 
 void BM1373_set_hash_counting_number(uint32_t hcn)
@@ -454,7 +456,7 @@ int BM1373_set_max_baud(void)
 
 static uint8_t id = 0;
 
-void BM1373_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
+bool BM1373_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
 {
     BM1373_job job;
     id = (id + 24) % 128;
@@ -482,7 +484,13 @@ void BM1373_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
     ESP_LOGI(TAG, "Send Job: %02X", job.job_id);
     #endif
 
-    _send_BM1373((TYPE_JOB | GROUP_SINGLE | CMD_WRITE), (uint8_t *)&job, sizeof(BM1373_job), BM1373_DEBUG_WORK);
+    bool sent = _send_BM1373((TYPE_JOB | GROUP_SINGLE | CMD_WRITE), (uint8_t *)&job, sizeof(BM1373_job), BM1373_DEBUG_WORK);
+    if (!sent) {
+        pthread_mutex_lock(&GLOBAL_STATE->valid_jobs_lock);
+        GLOBAL_STATE->valid_jobs[job.job_id] = 0;
+        pthread_mutex_unlock(&GLOBAL_STATE->valid_jobs_lock);
+    }
+    return sent;
 }
 
 task_result * BM1373_process_work(GlobalState * GLOBAL_STATE)

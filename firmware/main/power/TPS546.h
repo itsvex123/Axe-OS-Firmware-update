@@ -202,13 +202,14 @@ extern const TPS546_CONFIG TPS546_CONFIG_GAMMA_HEX;
 esp_err_t TPS546_init(TPS546_CONFIG config);
 
 void TPS546_read_mfr_info(uint8_t *);
-void TPS546_write_entire_config(void);
+esp_err_t TPS546_write_entire_config(void);
 int TPS546_get_frequency(void);
 void TPS546_set_frequency(int);
 int TPS546_get_temperature(void);
 float TPS546_get_vin(void);
 float TPS546_get_iout(void);
 float TPS546_get_vout(void);
+bool TPS546_get_output_checked(float *iout, float *vout);
 esp_err_t TPS546_set_vout(float volts);
 void TPS546_show_voltage_settings(void);
 void TPS546_print_status(void);

@@ -12,9 +12,9 @@ import { ControlValueAccessor, NG_VALUE_ACCESSOR } from '@angular/forms';
         [checked]="checked"
         [disabled]="disabled"
         (change)="onCheckboxChange($event)"
-        class="hidden peer"
+        class="sr-only peer"
       />
-      <div class="w-[18px] h-[18px] border border-checkbox-border bg-transparent hover:border-checkbox-hover flex items-center justify-center rounded-sm transition duration-150 peer-checked:bg-checkbox-bg peer-checked:border-checkbox-border">
+      <div class="w-[18px] h-[18px] border border-checkbox-border bg-transparent hover:border-checkbox-hover flex items-center justify-center rounded-sm transition duration-150 peer-focus-visible:ring-2 peer-focus-visible:ring-primary peer-checked:bg-checkbox-bg peer-checked:border-checkbox-border">
         <i class="pi pi-check text-[10px] text-white opacity-0 peer-checked:opacity-100 transition-opacity duration-150"></i>
       </div>
     </label>

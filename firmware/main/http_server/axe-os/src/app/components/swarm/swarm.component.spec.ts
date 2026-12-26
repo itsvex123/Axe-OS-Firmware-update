@@ -106,4 +106,7 @@ describe('SwarmComponent', () => {
     expect(element.querySelector('app-slider')).toBeTruthy();
     expect(element.querySelector('app-modal')).toBeTruthy();
   });
+  it('preserves actual zero hashrate rather than old ten minute rate', () => {
+    expect((component as any).fallbackDeviceModel({hashRate: 0, hashRate_10m: 200}).hashRate).toBe(0);
+  });
 });

@@ -429,6 +429,7 @@ static int setup_ble_access_cb(uint16_t conn_handle, uint16_t attr_handle, struc
     setup_ble_field_t field = (setup_ble_field_t)(uintptr_t)arg;
 
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        if (field == SETUP_BLE_FIELD_WIFI_PASSWORD || field == SETUP_BLE_FIELD_POOL_PASSWORD) return BLE_ATT_ERR_READ_NOT_PERMITTED;
         const char *value = setup_ble_get_field_value(field);
         int rc = os_mbuf_append(ctxt->om, value, strlen(value));
         return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -586,7 +587,7 @@ static const struct ble_gatt_chr_def setup_ble_characteristics[] = {
         .access_cb = setup_ble_access_cb,
         .arg = (void *)SETUP_BLE_FIELD_WIFI_PASSWORD,
         .descriptors = SETUP_BLE_USER_DESC("WiFi Password"),
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
     },
     {
         .uuid = &setup_ble_pool_url_uuid.u,
@@ -614,7 +615,7 @@ static const struct ble_gatt_chr_def setup_ble_characteristics[] = {
         .access_cb = setup_ble_access_cb,
         .arg = (void *)SETUP_BLE_FIELD_POOL_PASSWORD,
         .descriptors = SETUP_BLE_USER_DESC("Pool Password"),
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
     },
     {
         .uuid = &setup_ble_status_uuid.u,

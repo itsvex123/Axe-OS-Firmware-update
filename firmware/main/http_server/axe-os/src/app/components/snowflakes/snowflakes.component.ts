@@ -11,6 +11,13 @@ export class SnowflakesComponent implements OnInit, AfterViewInit, OnDestroy {
 
   public showSnowflakes = false;
   private intervalId?: number;
+  private containerEl?: HTMLDivElement;
+  private motion?: MediaQueryList;
+  private cleanup = new Set<number>();
+  private refresh = () => {
+    if (document.hidden || this.motion?.matches || !this.isDateInRange(11, 24, 11, 26)) this.stopSnow();
+    else if (this.intervalId === undefined) this.startSnow();
+  };
 
   ngOnInit(): void {
     // Configuration: Set the date range for snowflakes
@@ -40,15 +47,25 @@ export class SnowflakesComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   ngAfterViewInit(): void {
-    if (this.showSnowflakes) {
-      this.startSnow();
-    }
+    this.motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    this.motion.addEventListener('change', this.refresh);
+    document.addEventListener('visibilitychange', this.refresh);
+    this.refresh();
   }
 
   ngOnDestroy(): void {
-    if (this.intervalId) {
-      clearInterval(this.intervalId);
-    }
+    this.motion?.removeEventListener('change', this.refresh);
+    document.removeEventListener('visibilitychange', this.refresh);
+    this.stopSnow();
+  }
+
+  private stopSnow(): void {
+    if (this.intervalId !== undefined) clearInterval(this.intervalId);
+    this.intervalId = undefined;
+    this.cleanup.forEach(id => clearTimeout(id));
+    this.cleanup.clear();
+    this.containerEl?.remove();
+    this.containerEl = undefined;
   }
 
   private startSnow(): void {
@@ -56,8 +73,10 @@ export class SnowflakesComponent implements OnInit, AfterViewInit, OnDestroy {
     const containerEl = document.createElement('div');
     containerEl.classList.add('snowflake-container');
     el.appendChild(containerEl);
+    this.containerEl = containerEl;
 
     this.intervalId = window.setInterval(() => {
+      if (!this.isDateInRange(11, 24, 11, 26)) { this.stopSnow(); return; }
       const snowflake = document.createElement('div');
       snowflake.classList.add('snowflake');
 
@@ -76,11 +95,13 @@ export class SnowflakesComponent implements OnInit, AfterViewInit, OnDestroy {
       containerEl.appendChild(snowflake);
 
       // Remove after animation
-      setTimeout(() => {
+      const timer = window.setTimeout(() => {
+        this.cleanup.delete(timer);
         if (snowflake.parentNode) {
           snowflake.parentNode.removeChild(snowflake);
         }
       }, parseFloat(animationDuration) * 1000);
+      this.cleanup.add(timer);
     }, 200);
   }
 }

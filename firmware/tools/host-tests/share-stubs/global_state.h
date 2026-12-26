@@ -24,6 +24,7 @@ esp_transport_handle_t stratum_v1_transport_guard_acquire(stratum_v1_transport_g
 void stratum_v1_transport_guard_release(stratum_v1_transport_guard_t*);
 
 bool stratum_v1_transport_guard_seal_idle(stratum_v1_transport_guard_t*);
+bool stratum_v1_transport_guard_interrupt_idle_work(stratum_v1_transport_guard_t*, uint32_t);
 void *stratum_v1_transport_guard_acquire_session(stratum_v1_transport_guard_t*,uint32_t);
 void stratum_v1_transport_guard_interrupt(stratum_v1_transport_guard_t*);
 int esp_transport_poll_write(esp_transport_handle_t,int);

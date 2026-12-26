@@ -9,6 +9,10 @@ import { SelectOption } from '../../models/select-option.model';
     <div class="relative w-full" [id]="inputId">
       <div
         (click)="toggle($event)"
+        role="combobox" aria-haspopup="listbox"
+        [attr.aria-expanded]="isOpen" [attr.aria-disabled]="disabled"
+        [attr.aria-controls]="isOpen ? listId : null"
+        [attr.aria-activedescendant]="isOpen && focusedIndex >= 0 ? listId + '-' + focusedIndex : null"
         [attr.tabindex]="disabled ? -1 : 0"
         [class.border-primary]="isOpen"
         [class.opacity-50]="disabled"
@@ -20,7 +24,7 @@ import { SelectOption } from '../../models/select-option.model';
         <i class="pi pi-chevron-down text-xs transition-transform duration-200" [class.rotate-180]="isOpen"></i>
       </div>
       @if (isOpen) {
-        <ul
+        <ul role="listbox" [id]="listId"
           [class.bottom-full]="openUpward"
           [class.mb-1]="openUpward"
           [class.top-full]="!openUpward"
@@ -28,7 +32,7 @@ import { SelectOption } from '../../models/select-option.model';
           class="absolute z-50 left-0 w-full max-h-60 overflow-y-auto bg-bg-card border border-surface rounded shadow-lg list-none p-0 m-0"
         >
           @for (option of options; track option.value ?? $index; let i = $index) {
-            <li
+            <li role="option" [id]="listId + '-' + i" [attr.aria-selected]="option.value === value"
               (mouseenter)="focusedIndex = i"
               (mousedown)="$event.preventDefault()"
               (click)="select(option, $event)"
@@ -63,6 +67,8 @@ export class DropdownComponent implements ControlValueAccessor {
 
   @Output() onChange = new EventEmitter<any>();
 
+  private static nextId = 0;
+  readonly listId = `axe-dropdown-${DropdownComponent.nextId++}`;
   public value: any = null;
   public isOpen: boolean = false;
   public openUpward: boolean = false;
@@ -107,7 +113,7 @@ export class DropdownComponent implements ControlValueAccessor {
   }
 
   toggle(event: Event) {
-    if (this.disabled) return;
+    if (this.disabled || !this.options?.length) return;
     event.stopPropagation();
     this.isOpen = !this.isOpen;
     if (this.isOpen) {
@@ -138,7 +144,7 @@ export class DropdownComponent implements ControlValueAccessor {
 
   @HostListener('keydown', ['$event'])
   handleKeyDown(event: KeyboardEvent) {
-    if (this.disabled) return;
+    if (this.disabled || !this.options?.length) { this.isOpen = false; return; }
 
     switch (event.key) {
       case 'ArrowDown':

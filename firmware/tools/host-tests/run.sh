@@ -8,6 +8,9 @@ trap 'rm -rf "$build_dir"' EXIT
 export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
 flags=("${HOST_TEST_OPT:--O0}" -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -pthread -Itools/host-tests/stubs)
 gcc -Itools/host-tests/socket-stubs "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_socket.c tools/host-tests/test_pool_addresses.c -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo -o "$build_dir/pool_addresses"
+gcc "${flags[@]}" -Icomponents/dns_server/include -Imain/http_server tools/host-tests/test_network_validation.c -o "$build_dir/network_validation"
+python3 tools/host-tests/test_http_validation.py
+"$build_dir/network_validation"
 "$build_dir/pool_addresses"
 gcc "${flags[@]}" -Itools/host-tests/uart-stubs -Icomponents/asic/include components/asic/bm1370_rx.c components/asic/crc.c tools/host-tests/test_uart_recovery.c -o "$build_dir/uart"
 "$build_dir/uart"
@@ -46,10 +49,13 @@ gcc -Itools/host-tests/share-stubs "${flags[@]}" -Icomponents/stratum/include -I
 python3 tools/host-tests/test_r2.py
 python3 tools/host-tests/test_pool_settings.py
 python3 tools/host-tests/test_dispatch.py
+python3 tools/host-tests/test_serial_init.py
+python3 tools/host-tests/test_asic_baud.py
 python3 tools/host-tests/test_failback.py
 
 python3 tools/host-tests/test_coordinator.py
 python3 tools/host-tests/test_checkpoints.py
+python3 tools/host-tests/test_board_energy.py
 if [ -n "${VEX_CJSON_DIR:-}" ] || [ -f managed_components/espressif__cjson/cJSON/cJSON.c ]; then
     python3 tools/host-tests/test_v1_handoff.py
 fi

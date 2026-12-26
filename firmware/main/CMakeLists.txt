@@ -112,6 +112,10 @@ idf_build_set_property(COMPILE_OPTIONS "-DLV_CONF_PATH=\"${CMAKE_SOURCE_DIR}/mai
 
 set(WEB_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/http_server/axe-os")
 
+# Capture the built assets as explicit dependencies; regenerate embedding if a
+# packaged file changes instead of relying only on the Python generator mtime.
+file(GLOB_RECURSE WEB_UI_ASSETS "${WEB_SRC_DIR}/dist/axe-os/*")
+
 if("$ENV{GITHUB_ACTIONS}" STREQUAL "true")
     message(STATUS "Running on GitHub Actions. Web ui will be prebuilt.")
 
@@ -121,7 +125,7 @@ if("$ENV{GITHUB_ACTIONS}" STREQUAL "true")
                 "${WEB_SRC_DIR}/dist/axe-os"
                 "${CMAKE_CURRENT_BINARY_DIR}/embedded_web_ui.c"
                 "${CMAKE_CURRENT_BINARY_DIR}/embedded_web_ui.h"
-        DEPENDS "${CMAKE_SOURCE_DIR}/tools/embed_web_ui.py"
+        DEPENDS "${CMAKE_SOURCE_DIR}/tools/embed_web_ui.py" ${WEB_UI_ASSETS}
         COMMENT "Generating embedded Web UI source files (CI)"
         VERBATIM
     )
@@ -133,21 +137,32 @@ if("$ENV{GITHUB_ACTIONS}" STREQUAL "true")
 
 else()
     find_program(NPM_EXECUTABLE npm)
-    if(NOT NPM_EXECUTABLE AND NOT EXISTS ${WEB_SRC_DIR}/dist)
+    if(NOT NPM_EXECUTABLE)
         message(FATAL_ERROR "npm is not found! Please install it to proceed.")
     endif()
 
-    # OpenAPI generation - only when openapi.yaml changes
+    # A lockfile change or missing dependencies requires a locked install.
+    set(WEB_NPM_STAMP "${WEB_SRC_DIR}/node_modules/.axeos-locked-install")
+    add_custom_command(
+        OUTPUT ${WEB_NPM_STAMP}
+        COMMAND ${NPM_EXECUTABLE} ci --include=dev --ignore-scripts
+        COMMAND ${CMAKE_COMMAND} -E touch ${WEB_NPM_STAMP}
+        WORKING_DIRECTORY ${WEB_SRC_DIR}
+        DEPENDS "${WEB_SRC_DIR}/package.json" "${WEB_SRC_DIR}/package-lock.json"
+        COMMENT "Installing locked AxeOS dependencies"
+        VERBATIM USES_TERMINAL
+    )
+
+    # OpenAPI generation - repeat on dependency or generator changes
     set(OPENAPI_SPEC "${CMAKE_CURRENT_SOURCE_DIR}/http_server/openapi.yaml")
     set(OPENAPI_STAMP "${CMAKE_BINARY_DIR}/openapi_generate.stamp")
 
     add_custom_command(
         OUTPUT ${OPENAPI_STAMP}
-        COMMAND ${NPM_EXECUTABLE} i
         COMMAND ${NPM_EXECUTABLE} run generate:api
         COMMAND ${CMAKE_COMMAND} -E touch ${OPENAPI_STAMP}
         WORKING_DIRECTORY ${WEB_SRC_DIR}
-        DEPENDS ${OPENAPI_SPEC}
+        DEPENDS ${OPENAPI_SPEC} ${WEB_NPM_STAMP} "${WEB_SRC_DIR}/ng-openapi-gen.json"
         COMMENT "Generating API client from OpenAPI spec (openapi.yaml changed)"
         VERBATIM
         USES_TERMINAL
@@ -166,6 +181,8 @@ else()
         "${WEB_SRC_DIR}/angular.json"
         "${WEB_SRC_DIR}/tsconfig.json"
         "${WEB_SRC_DIR}/tsconfig.app.json"
+        "${WEB_SRC_DIR}/.postcssrc.json"
+        "${WEB_SRC_DIR}/only-gzip.js"
     )
 
     # Use a stamp file to track when the build was last done
@@ -176,11 +193,10 @@ else()
     # Custom command that only runs when source files change
     add_custom_command(
         OUTPUT ${WEB_UI_STAMP} ${WEB_UI_OUTPUT}
-        COMMAND ${NPM_EXECUTABLE} i
         COMMAND ${NPM_EXECUTABLE} run build:no-api-gen
         COMMAND ${CMAKE_COMMAND} -E touch ${WEB_UI_STAMP}
         WORKING_DIRECTORY ${WEB_SRC_DIR}
-        DEPENDS ${WEB_UI_SOURCES} ${OPENAPI_STAMP}
+        DEPENDS ${WEB_UI_SOURCES} ${OPENAPI_STAMP} ${WEB_NPM_STAMP}
         COMMENT "Building Web UI (source files changed)"
         VERBATIM
         USES_TERMINAL
@@ -200,7 +216,7 @@ else()
                 "${WEB_SRC_DIR}/dist/axe-os"
                 "${CMAKE_CURRENT_BINARY_DIR}/embedded_web_ui.c"
                 "${CMAKE_CURRENT_BINARY_DIR}/embedded_web_ui.h"
-        DEPENDS ${WEB_UI_STAMP} "${CMAKE_SOURCE_DIR}/tools/embed_web_ui.py"
+        DEPENDS ${WEB_UI_STAMP} "${CMAKE_SOURCE_DIR}/tools/embed_web_ui.py" ${WEB_UI_ASSETS}
         COMMENT "Generating embedded Web UI source files"
         VERBATIM
     )

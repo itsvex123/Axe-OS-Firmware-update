@@ -23,6 +23,7 @@ static task_result result;
 static uint32_t active_generation=12;
 static unsigned controls, v2_acquired, v2_released, v2_sent;
 bool stratum_v1_transport_guard_seal_idle(stratum_v1_transport_guard_t*g){assert(g==&state.v1_transport_guard);return true;}
+bool stratum_v1_transport_guard_interrupt_idle_work(stratum_v1_transport_guard_t*g,uint32_t generation){assert(g==&state.v2_transport_guard);return generation==active_generation;}
 void *stratum_v1_transport_guard_acquire_session(stratum_v1_transport_guard_t*g,uint32_t s){(void)g;return s==12?(void*)1:NULL;}
 void stratum_v1_transport_guard_interrupt(stratum_v1_transport_guard_t*g){(void)g;abort();}
 int STRATUM_V1_control_reply(void*t,int id,bool version,bool(*priority)(void)){assert(t&&id==77&&version&&!priority());controls++;return 1;}
@@ -160,10 +161,13 @@ int main(void) {
  assert(sends==27&&order[25]==102&&order[26]==35);
  assert(share_sender_enqueue_control(12,77,true));assert(share_sender_enqueue_control(18,78,true));
  result.nonce=103;assert(share_sender_enqueue(&job,&result,true));
+ assert(!share_sender_request_fresh_standard(&state,active_generation));
  assert(!share_sender_try_handoff(&state,false));
  if(!setjmp(done))run_sender(sender_arg);
  assert(controls==1&&order[27]==103);
  share_sender_classifying(true);assert(!share_sender_try_handoff(&state,false));share_sender_classifying(false);
+ assert(!share_sender_request_fresh_standard(&state,active_generation-1));
+ assert(share_sender_request_fresh_standard(&state,active_generation));
  assert(share_sender_try_handoff(&state,false));
  // With all normal slots full, feed the actual regtest genesis digest through the production comparator and sender.
  const uint8_t genesis[32]={0x6,0x22,0x6e,0x46,0x11,0x1a,0xb,0x59,0xca,0xaf,0x12,0x60,0x43,0xeb,0x5b,0xbf,0x28,0xc3,0x4f,0x3a,0x5e,0x33,0x2a,0x1f,0xc7,0xb2,0xb7,0x3c,0xf1,0x88,0x91,0xf};

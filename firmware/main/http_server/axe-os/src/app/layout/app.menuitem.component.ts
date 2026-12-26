@@ -38,6 +38,7 @@ export class AppMenuitemComponent implements OnInit, OnDestroy {
     menuSourceSubscription: Subscription;
 
     menuResetSubscription: Subscription;
+    private routeSubscription: Subscription;
 
     key: string = "";
 
@@ -59,7 +60,7 @@ export class AppMenuitemComponent implements OnInit, OnDestroy {
             this.active = false;
         });
 
-        this.router.events.pipe(filter(event => event instanceof NavigationEnd))
+        this.routeSubscription = this.router.events.pipe(filter(event => event instanceof NavigationEnd))
             .subscribe(params => {
                 if (this.item.routerLink) {
                     this.updateActiveStateFromRoute();
@@ -113,6 +114,7 @@ export class AppMenuitemComponent implements OnInit, OnDestroy {
     }
 
     ngOnDestroy() {
+        this.routeSubscription.unsubscribe();
         if (this.menuSourceSubscription) {
             this.menuSourceSubscription.unsubscribe();
         }

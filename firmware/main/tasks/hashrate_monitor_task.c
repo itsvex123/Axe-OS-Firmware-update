@@ -98,7 +98,8 @@ bool hashrate_counters_paired(const measurement_t *total, const measurement_t *e
 {
     // Same sampling window at both ends. A missed reply must not combine a
     // two-second error delta with a one-second total. Timestamps are monotonic.
-    if (!total->interval_us || !error->interval_us || total->time_us > now_us || error->time_us > now_us ||
+    if (!total->interval_us || !error->interval_us || total->interval_us > total->time_us ||
+        error->interval_us > error->time_us || total->time_us > now_us || error->time_us > now_us ||
         now_us - total->time_us > 2500000 || now_us - error->time_us > 2500000) return false;
     return apart(total->time_us, error->time_us) <= 250000 &&
            apart(total->time_us - total->interval_us, error->time_us - error->interval_us) <= 250000;
@@ -200,6 +201,7 @@ void hashrate_monitor_task(void *pvParameters)
     mining_health_state health = {0};
     mining_health_status previous_health = HEALTH_WARMUP;
     bool was_asic_initialized = false;
+    bool telemetry_stale = false;
     TickType_t taskWakeTime = xTaskGetTickCount();
     while (1) {
         bool is_asic_initialized = GLOBAL_STATE->ASIC_initalized;
@@ -213,30 +215,6 @@ void hashrate_monitor_task(void *pvParameters)
         }
         was_asic_initialized = is_asic_initialized;
 
-        if (is_asic_initialized) {
-            ASIC_read_registers(GLOBAL_STATE);
-            vTaskDelay(100 / portTICK_PERIOD_MS);
-
-            pthread_mutex_lock(&HASHRATE_MONITOR_MODULE->lock);
-            float current_hashrate = sum_hashrates(HASHRATE_MONITOR_MODULE->total_measurement, asic_count);
-            float error_hashrate = sum_hashrates(HASHRATE_MONITOR_MODULE->error_measurement, asic_count);
-            bool paired = asic_count != 1 || GLOBAL_STATE->DEVICE_CONFIG.family.asic.id != BM1370 ||
-                hashrate_counters_paired(HASHRATE_MONITOR_MODULE->total_measurement,
-                                         HASHRATE_MONITOR_MODULE->error_measurement, esp_timer_get_time());
-            pthread_mutex_unlock(&HASHRATE_MONITOR_MODULE->lock);
-
-            SYSTEM_MODULE->current_hashrate = current_hashrate;
-            SYSTEM_MODULE->error_percentage = !paired ? NAN : (current_hashrate > 0 ? error_hashrate / current_hashrate * 100.f : 0);
-
-
-        } else {
-            SYSTEM_MODULE->current_hashrate = 0;
-            SYSTEM_MODULE->error_percentage = 0;
-        }
-
-        // A stopped second is a real second in the sustained-rate averages.
-        update_hashrate_averages(SYSTEM_MODULE);
-
         mining_health_sample sample = {0};
         sample.eligible = asic_count == 1 && hash_domains == 4 &&
             GLOBAL_STATE->DEVICE_CONFIG.family.asic.id == BM1370 &&
@@ -246,16 +224,51 @@ void hashrate_monitor_task(void *pvParameters)
             fabsf(GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency -
                   GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value) < 1.0f;
         sample.expected_ghs = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate;
-        sample.total_ghs = SYSTEM_MODULE->current_hashrate;
-        if (sample.eligible) {
+
+        bool stale = false;
+        if (is_asic_initialized) {
+            ASIC_read_registers(GLOBAL_STATE);
+            vTaskDelay(100 / portTICK_PERIOD_MS);
+
             pthread_mutex_lock(&HASHRATE_MONITOR_MODULE->lock);
-            sample.total_time_us = HASHRATE_MONITOR_MODULE->total_measurement[0].time_us;
-            for (unsigned i = 0; i < 4; i++) {
-                sample.domain_ghs[i] = HASHRATE_MONITOR_MODULE->domain_measurements[0][i].hashrate;
-                sample.domain_time_us[i] = HASHRATE_MONITOR_MODULE->domain_measurements[0][i].time_us;
+            float current_hashrate = sum_hashrates(HASHRATE_MONITOR_MODULE->total_measurement, asic_count);
+            float error_hashrate = sum_hashrates(HASHRATE_MONITOR_MODULE->error_measurement, asic_count);
+            uint64_t now_us = esp_timer_get_time();
+            bool gamma = asic_count == 1 && GLOBAL_STATE->DEVICE_CONFIG.family.asic.id == BM1370;
+            const measurement_t *total = HASHRATE_MONITOR_MODULE->total_measurement;
+            bool paired = !gamma || hashrate_counters_paired(total,
+                                          HASHRATE_MONITOR_MODULE->error_measurement, now_us);
+            // A cached Gamma counter is not sustained work. Require a fresh,
+            // actually measured interval; zero is conservative when unavailable.
+            stale = gamma && (!total->interval_us || !total->time_us ||
+                         total->time_us > now_us || now_us - total->time_us > 2500000 ||
+                         !isfinite(current_hashrate) || current_hashrate < 0);
+            // Take total/domain data in the same lock acquisition so health
+            // cannot compare measurements from different interrupt windows.
+            if (sample.eligible) {
+                sample.total_time_us = stale ? 0 : total->time_us;
+                for (unsigned i = 0; i < 4; i++) {
+                    sample.domain_ghs[i] = HASHRATE_MONITOR_MODULE->domain_measurements[0][i].hashrate;
+                    sample.domain_time_us[i] = HASHRATE_MONITOR_MODULE->domain_measurements[0][i].time_us;
+                }
             }
             pthread_mutex_unlock(&HASHRATE_MONITOR_MODULE->lock);
+
+            SYSTEM_MODULE->current_hashrate = stale ? 0 : current_hashrate;
+            SYSTEM_MODULE->error_percentage = !paired || stale ? NAN : (current_hashrate > 0 ? error_hashrate / current_hashrate * 100.f : 0);
+        } else {
+            SYSTEM_MODULE->current_hashrate = 0;
+            SYSTEM_MODULE->error_percentage = 0;
         }
+        if (stale != telemetry_stale) {
+            if (stale) ESP_LOGW(TAG, "Gamma counter unavailable; sustained-rate estimate excludes stale work");
+            else if (is_asic_initialized) ESP_LOGI(TAG, "Gamma counter telemetry recovered");
+            telemetry_stale = stale;
+        }
+
+        // A stopped or unobserved second cannot count toward sustained rate.
+        update_hashrate_averages(SYSTEM_MODULE);
+        sample.total_ghs = SYSTEM_MODULE->current_hashrate;
         mining_health_status status = mining_health_update(&health, &sample, esp_timer_get_time());
         if (status != previous_health) {
             if (status == HEALTH_SILENT_DOMAIN || status == HEALTH_NO_HASHING || status == HEALTH_WEAK_DOMAIN) {
@@ -288,6 +301,19 @@ void hashrate_monitor_register_read(void *pvParameters, register_type_t register
         return;
     }
 
+    int domains = GLOBAL_STATE->DEVICE_CONFIG.family.asic.hash_domains;
+    if (register_type >= REGISTER_DOMAIN_0_COUNT && register_type <= REGISTER_DOMAIN_3_COUNT &&
+        (int)(register_type - REGISTER_DOMAIN_0_COUNT) >= domains) {
+        ESP_LOGW(TAG, "Ignoring unexpected domain register");
+        return;
+    }
+    if (register_type == REGISTER_HASHRATE && domains <= 0) return;
+
+    // Diagnostic-only events must not acquire the measurement mutex.
+    if (register_type == REGISTER_PLL_PARAM) {
+        ESP_LOGD(TAG, "PLL param read asic %d: 0x%08" PRIX32, asic_nr, value);
+        return;
+    }
     pthread_mutex_lock(&HASHRATE_MONITOR_MODULE->lock);
 
     switch(register_type) {

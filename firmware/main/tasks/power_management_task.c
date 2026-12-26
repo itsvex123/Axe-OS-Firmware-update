@@ -74,12 +74,17 @@ static void mining_stop(GlobalState * GLOBAL_STATE)
     ESP_LOGI(TAG, "Mining stopped");
 }
 
-static uint8_t mining_start(GlobalState * GLOBAL_STATE)
+static void initialize_frequency_at(GlobalState *state, float frequency);
+
+static uint8_t mining_start_at(GlobalState * GLOBAL_STATE, uint16_t voltage, float frequency)
 {
     ESP_LOGI(TAG, "Starting mining");
 
-    // Restore voltage from NVS
-    uint16_t voltage = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
+    // Use the exact validated recovery pair, not a later asynchronous cache read.
+    if (!isfinite(frequency) || frequency < ASIC_MIN_FREQUENCY_MHZ || frequency > 800.0f || voltage < 700 || voltage > 1600) {
+        power_latch_fault(GLOBAL_STATE, "Invalid saved ASIC settings");
+        return 0;
+    }
     if (VCORE_set_voltage(GLOBAL_STATE, (double) voltage / 1000.0) != ESP_OK) {
         power_latch_fault(GLOBAL_STATE, "ASIC voltage restore failed");
         mining_stop(GLOBAL_STATE); return 0;
@@ -92,7 +97,7 @@ static uint8_t mining_start(GlobalState * GLOBAL_STATE)
     uart_flush(UART_NUM_1);
     vTaskDelay(100 / portTICK_PERIOD_MS);
 
-    POWER_MANAGEMENT_init_frequency(GLOBAL_STATE);
+    initialize_frequency_at(GLOBAL_STATE, frequency);
     // Stabilization delay of 2000ms prevents race conditions where tasks are
     // just starting to use the ASIC while power management tries to change frequency
     uint8_t chip_count = asic_initialize(GLOBAL_STATE, ASIC_INIT_RECOVERY, 2000);
@@ -106,6 +111,12 @@ static uint8_t mining_start(GlobalState * GLOBAL_STATE)
     }
 
     return chip_count;
+}
+
+static uint8_t mining_start(GlobalState *state)
+{
+    return mining_start_at(state, nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE),
+                           nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY));
 }
 
 static float expected_hashrate(GlobalState * GLOBAL_STATE)
@@ -122,9 +133,8 @@ static void apply_requested_frequency(GlobalState *state, float frequency)
     ASIC_set_nonce_space(state);
 }
 
-void POWER_MANAGEMENT_init_frequency(GlobalState * GLOBAL_STATE)
+static void initialize_frequency_at(GlobalState * GLOBAL_STATE, float frequency)
 {
-    float frequency = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
 
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value = frequency;
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency = 50.0;
@@ -133,6 +143,11 @@ void POWER_MANAGEMENT_init_frequency(GlobalState * GLOBAL_STATE)
     char expected_hashrate_str[16] = {0};
     suffixString(GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate * 1e9, expected_hashrate_str, sizeof(expected_hashrate_str), 0);
     ESP_LOGI(TAG, "ASIC Frequency: %g MHz, Expected hashrate: %sH/s", frequency, expected_hashrate_str);
+}
+
+void POWER_MANAGEMENT_init_frequency(GlobalState *state)
+{
+    initialize_frequency_at(state, nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY));
 }
 
 void POWER_MANAGEMENT_task(void * pvParameters)
@@ -215,11 +230,16 @@ void POWER_MANAGEMENT_task(void * pvParameters)
 
             last_known_asic_voltage = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
             last_known_asic_frequency = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
-            nvs_config_set_bool(NVS_CONFIG_AUTO_FAN_SPEED, false);
-            nvs_config_set_u16(NVS_CONFIG_MANUAL_FAN_SPEED, 100);
-            nvs_config_set_bool(NVS_CONFIG_OVERHEAT_MODE, true);
             ESP_LOGW(TAG, "Entering safe mode due to overheat condition. System operation halted.");
+            // Fan controller override is independent of the configured profile.
+            // Do not overwrite the user's auto/manual preference.
+            sys_module->overheat_mode = true; // Immediate fan safety override before NVS can block.
             mining_stop(GLOBAL_STATE);
+            if (!nvs_config_save_overheat_mode(true)) {
+                power_latch_fault(GLOBAL_STATE, "Could not persist thermal recovery state");
+                is_paused = true;
+                continue;
+            }
             
             // Note: ASIC temperature readings are invalid when ASIC is powered down (returns -1)
             // For 600-series boards that use ASIC thermal diode, we rely on VR temp and fixed cooling time
@@ -274,8 +294,13 @@ void POWER_MANAGEMENT_task(void * pvParameters)
                 continue;
             }
             
-            nvs_config_set_u16(NVS_CONFIG_ASIC_VOLTAGE, reduced_voltage);
-            nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, reduced_asic_frequency);
+            if (!nvs_config_save_recovery_settings(reduced_voltage, reduced_asic_frequency) ||
+                nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE) != reduced_voltage ||
+                nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY) != reduced_asic_frequency) {
+                power_latch_fault(GLOBAL_STATE, "Could not persist reduced thermal recovery settings");
+                is_paused = true;
+                continue;
+            }
             
             ESP_LOGI(TAG, "Restoring at reduced settings: %umV (was %umV), %.0f MHz (was %.0f MHz)",
                      reduced_voltage, last_known_asic_voltage, reduced_asic_frequency, last_known_asic_frequency);
@@ -284,14 +309,17 @@ void POWER_MANAGEMENT_task(void * pvParameters)
                 is_paused = true;
                 continue;
             }
-            uint8_t chip_count = mining_start(GLOBAL_STATE);
+            uint8_t chip_count = mining_start_at(GLOBAL_STATE, reduced_voltage, reduced_asic_frequency);
             if (chip_count == 0) { is_paused = true; continue; }
-
-            if (chip_count > 0) {
-                // Initialization has restored the reduced recovery settings.
-                nvs_config_set_bool(NVS_CONFIG_OVERHEAT_MODE, false);
-                ESP_LOGI(TAG, "Resuming normal operation at %.0f MHz.", reduced_asic_frequency);
+            // Clearing the flag must also complete successfully.
+            if (!nvs_config_save_overheat_mode(false)) {
+                power_latch_fault(GLOBAL_STATE, "Could not clear thermal recovery state");
+                mining_stop(GLOBAL_STATE);
+                is_paused = true;
+                continue;
             }
+            sys_module->overheat_mode = false; // Only release after successful persistence.
+            ESP_LOGI(TAG, "Resuming normal operation at %.0f MHz.", reduced_asic_frequency);
             last_asic_frequency = power_management->frequency_value;
             continue; // Re-read sensors after ASIC initialization.
         }
@@ -302,6 +330,14 @@ void POWER_MANAGEMENT_task(void * pvParameters)
         float asic_frequency = GLOBAL_STATE->SELF_TEST_MODULE.is_active
                                  ? GLOBAL_STATE-> DEVICE_CONFIG.family.asic.default_frequency_mhz
                                  : nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
+
+        if (!isfinite(asic_frequency) || asic_frequency < ASIC_MIN_FREQUENCY_MHZ ||
+            asic_frequency > 800.0f || core_voltage < 700 || core_voltage > 1600) {
+            power_latch_fault(GLOBAL_STATE, "Requested ASIC settings invalid");
+            mining_stop(GLOBAL_STATE);
+            is_paused = true;
+            continue;
+        }
 
         // When reducing both settings, reduce the clock before lowering voltage.
         // Increases still receive their requested voltage before the clock ramp.

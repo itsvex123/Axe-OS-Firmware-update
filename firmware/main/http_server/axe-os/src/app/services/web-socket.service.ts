@@ -10,7 +10,7 @@ export class WebsocketService {
 
   constructor() {
     this.ws$ = webSocket({
-      url: `ws://${window.location.host}/api/ws`,
+      url: `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/api/ws`,
       deserializer: (e: MessageEvent) => { return e.data }
     });
   }

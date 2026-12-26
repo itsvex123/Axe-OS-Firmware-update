@@ -21,6 +21,7 @@ static const char *TAG = "asic_init";
 
 uint8_t asic_initialize(GlobalState *GLOBAL_STATE, asic_init_mode_t mode, uint32_t stabilization_delay_ms)
 {
+    GLOBAL_STATE->ASIC_initalized = false;
     const char *mode_str = (mode == ASIC_INIT_COLD_BOOT) ? "cold boot" : "recovery";
     const uint8_t max_attempts = GLOBAL_STATE->DEVICE_CONFIG.family.asic.init_retry_attempts > 0
                                      ? GLOBAL_STATE->DEVICE_CONFIG.family.asic.init_retry_attempts
@@ -47,12 +48,18 @@ uint8_t asic_initialize(GlobalState *GLOBAL_STATE, asic_init_mode_t mode, uint32
     if (!uart_initialized) {
         // Fresh boot - full UART initialization
         ESP_LOGI(TAG, "Performing full UART initialization");
-        SERIAL_init();
+        if (SERIAL_init() != ESP_OK) {
+            GLOBAL_STATE->SYSTEM_MODULE.asic_status = "ASIC UART initialization failed";
+            return 0;
+        }
     } else {
         // Live recovery - ASIC was reset, UART needs baud reset to 115200
         // This preserves the running system and avoids reboot
         ESP_LOGI(TAG, "UART already initialized, resetting baud to %d", UART_FREQ);
-        SERIAL_set_baud(UART_FREQ);
+        if (SERIAL_set_baud(UART_FREQ) != ESP_OK) {
+            GLOBAL_STATE->SYSTEM_MODULE.asic_status = "ASIC UART baud reset failed";
+            return 0;
+        }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 
@@ -97,6 +104,9 @@ uint8_t asic_initialize(GlobalState *GLOBAL_STATE, asic_init_mode_t mode, uint32
     SERIAL_clear_buffer();
 
     hashrate_monitor_reset_measurements(GLOBAL_STATE); // registers restarted, even after a sub-poll reset
+    atomic_store_explicit(&GLOBAL_STATE->asic_init_generation,
+        atomic_load_explicit(&GLOBAL_STATE->asic_init_generation, memory_order_relaxed) + 1,
+        memory_order_release);
     GLOBAL_STATE->ASIC_initalized = true;
     
     if (stabilization_delay_ms > 0) {

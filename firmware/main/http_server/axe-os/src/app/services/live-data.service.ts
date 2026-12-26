@@ -1,6 +1,6 @@
 import { Injectable } from '@angular/core';
-import { BehaviorSubject, Observable, Subject, EMPTY, timer, merge, fromEvent } from 'rxjs';
-import { catchError, retry, share, tap, switchMap, startWith, scan, shareReplay, map, timeout, bufferTime, filter, distinctUntilChanged, exhaustMap } from 'rxjs/operators';
+import { BehaviorSubject, Observable, Subject, EMPTY, timer, merge, fromEvent, defer } from 'rxjs';
+import { catchError, retry, repeat, finalize, share, tap, switchMap, startWith, scan, shareReplay, map, timeout, bufferTime, filter, distinctUntilChanged, exhaustMap } from 'rxjs/operators';
 import { webSocket, WebSocketSubject } from 'rxjs/webSocket';
 import { SystemInfo as ISystemInfo } from 'src/app/generated/models';
 import { SystemApiService } from './system.service';
@@ -42,13 +42,11 @@ export class LiveDataService {
         return timer(0, interval).pipe(
           exhaustMap(() => {
             // Only poll if not connected OR if backgrounded (to keep data fresh)
-            if (this.connectedSubject.value && state === 'visible') return EMPTY;
+            const live = this.connectedSubject.value && this.lastMessageAt > 0 && Date.now() - this.lastMessageAt < 5000;
+            if (live && state === 'visible') return EMPTY;
+            if (!live) this.connectedSubject.next(false);
             return this.systemService.getInfo().pipe(
-              tap(() => {
-                if (!this.connectedSubject.value) {
-                  this.connectedSubject.next(true);
-                }
-              }),
+              timeout(5000),
               catchError(() => EMPTY)
             );
           })
@@ -58,7 +56,7 @@ export class LiveDataService {
     );
 
     const updates$ = merge(
-      this.connect().pipe(switchMap(() => EMPTY), catchError(() => EMPTY)),
+      (environment.mock || !window.location.host ? EMPTY : defer(() => this.connect()).pipe(retry({ delay: 5000 }), repeat({ delay: 5000 }), switchMap(() => EMPTY), catchError(() => EMPTY))),
       this.updates$.pipe(
         // Buffer updates to handle bursts when tab is resumed (1000ms = 1Hz UI refresh)
         bufferTime(1000),
@@ -68,14 +66,7 @@ export class LiveDataService {
       fallbackPolling$
     );
 
-    const initialInfo$ = this.systemService.getInfo().pipe(
-      catchError(err => {
-        console.error('Initial info fetch failed', err);
-        return EMPTY;
-      })
-    );
-
-    this.info$ = merge(initialInfo$, updates$).pipe(
+    this.info$ = updates$.pipe(
       scan((acc: ISystemInfo, curr: Partial<ISystemInfo>) => ({ ...acc, ...curr } as ISystemInfo), {} as ISystemInfo),
       // Ensure we have at least once received a message with a recognizable field before emitting
       filter(info => !!info.version || !!info.uptimeSeconds),
@@ -99,7 +90,7 @@ export class LiveDataService {
           this.openedAt = Date.now();
           this.lastMessageAt = 0;
           console.log('Live WebSocket connected');
-          this.connectedSubject.next(true);
+          this.connectedSubject.next(false);
         }
       },
       closeObserver: {
@@ -118,12 +109,13 @@ export class LiveDataService {
     return this.socket$.pipe(
       timeout(10000),
       tap(msg => {
-        this.lastMessageAt = Date.now();
         if (msg.event === 'update' && msg.data) {
+          this.lastMessageAt = Date.now();
+          this.connectedSubject.next(true);
           this.updates$.next(msg.data);
         }
       }),
-      retry({ delay: 5000 }),
+      finalize(() => { this.connectedSubject.next(false); this.socket$ = null; }),
       share({ resetOnRefCountZero: false })
     );
   }

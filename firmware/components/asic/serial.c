@@ -31,13 +31,14 @@ esp_err_t SERIAL_init(void)
         .rx_flow_ctrl_thresh = 122,
     };
     // Configure UART1 parameters
-    ESP_ERROR_CHECK_WITHOUT_ABORT(uart_param_config(UART_NUM_1, &uart_config));
+    esp_err_t result = uart_param_config(UART_NUM_1, &uart_config);
+    if (result != ESP_OK) return result;
     // Set UART1 pins(TX: IO17, RX: I018)
-    ESP_ERROR_CHECK_WITHOUT_ABORT(uart_set_pin(UART_NUM_1, ECHO_TEST_TXD, ECHO_TEST_RXD, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    result = uart_set_pin(UART_NUM_1, ECHO_TEST_TXD, ECHO_TEST_RXD, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    if (result != ESP_OK) return result;
 
     // Install UART driver (we don't need an event queue here)
-    // tx buffer 0 so the tx time doesn't overlap with the job wait time
-    //  by returning before the job is written
+    // Buffered TX accepts work before physical wire completion.
     return uart_driver_install(UART_NUM_1, BUF_SIZE * 2, BUF_SIZE * 2, 0, NULL, 0);
 }
 
@@ -51,11 +52,9 @@ esp_err_t SERIAL_set_baud(int baud)
     ESP_LOGI(TAG, "Changing UART baud to %i", baud);
 
     // Make sure that we are done writing before setting a new baudrate.
-    ESP_ERROR_CHECK_WITHOUT_ABORT(uart_wait_tx_done(UART_NUM_1, 1000 / portTICK_PERIOD_MS));
-
-    ESP_ERROR_CHECK_WITHOUT_ABORT(uart_set_baudrate(UART_NUM_1, baud));
-
-    return ESP_OK;
+    esp_err_t result = uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(1000));
+    if (result != ESP_OK) return result;
+    return uart_set_baudrate(UART_NUM_1, baud);
 }
 
 int SERIAL_send(uint8_t *data, int len, bool debug)

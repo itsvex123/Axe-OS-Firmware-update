@@ -13,6 +13,7 @@ esp_err_t device_config_init(GlobalState * GLOBAL_STATE)
     // TODO: Read board version from eFuse
 
     char * board_version = nvs_config_get_string(NVS_CONFIG_BOARD_VERSION);
+    if (!board_version) return ESP_FAIL;
     bool found_default = false;
 
     for (int i = 0 ; i < ARRAY_SIZE(default_configs); i++) {
@@ -32,11 +33,12 @@ esp_err_t device_config_init(GlobalState * GLOBAL_STATE)
         ESP_LOGI(TAG, "Custom Board Version: %s", board_version);
 
         GLOBAL_STATE->DEVICE_CONFIG.board_version = strdup(board_version);
+        if (!GLOBAL_STATE->DEVICE_CONFIG.board_version) { free(board_version); return ESP_ERR_NO_MEM; }
 
         char * device_model = nvs_config_get_string(NVS_CONFIG_DEVICE_MODEL);
 
         for (int i = 0 ; i < ARRAY_SIZE(default_families); i++) {
-            if (strcasecmp(default_families[i].name, device_model) == 0) {
+            if (device_model && strcasecmp(default_families[i].name, device_model) == 0) {
                 GLOBAL_STATE->DEVICE_CONFIG.family = default_families[i];
 
                 ESP_LOGI(TAG, "Device Model: %s", GLOBAL_STATE->DEVICE_CONFIG.family.name);
@@ -46,10 +48,12 @@ esp_err_t device_config_init(GlobalState * GLOBAL_STATE)
         }
 
         char * asic_model = nvs_config_get_string(NVS_CONFIG_ASIC_MODEL);
+        bool asic_found = false;
 
         for (int i = 0 ; i < ARRAY_SIZE(default_asic_configs); i++) {
-            if (strcasecmp(default_asic_configs[i].name, asic_model) == 0) {
+            if (asic_model && strcasecmp(default_asic_configs[i].name, asic_model) == 0) {
                 GLOBAL_STATE->DEVICE_CONFIG.family.asic = default_asic_configs[i];
+                asic_found = true;
 
                 ESP_LOGI(TAG, "ASIC: %dx %s (%d cores)", GLOBAL_STATE->DEVICE_CONFIG.family.asic_count, GLOBAL_STATE->DEVICE_CONFIG.family.asic.name, GLOBAL_STATE->DEVICE_CONFIG.family.asic.core_count);
 
@@ -59,6 +63,13 @@ esp_err_t device_config_init(GlobalState * GLOBAL_STATE)
 
         free(device_model);
         free(asic_model);
+        if (!asic_found || !GLOBAL_STATE->DEVICE_CONFIG.family.name ||
+            !GLOBAL_STATE->DEVICE_CONFIG.family.asic_count ||
+            !GLOBAL_STATE->DEVICE_CONFIG.family.voltage_domains) {
+            ESP_LOGE(TAG, "Unrecognized or incomplete custom hardware configuration");
+            free(board_version);
+            return ESP_ERR_INVALID_ARG;
+        }
     }
 
     if (nvs_config_has_key(NVS_CONFIG_PLUG_SENSE)) {

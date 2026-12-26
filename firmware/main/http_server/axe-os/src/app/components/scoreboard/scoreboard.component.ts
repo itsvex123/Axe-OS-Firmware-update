@@ -1,5 +1,5 @@
 import { Component, OnInit, OnDestroy } from '@angular/core';
-import { Observable, Subject, merge, switchMap, map, shareReplay, timer, takeUntil, finalize } from 'rxjs';
+import { Observable, Subject, merge, switchMap, map, shareReplay, timer, takeUntil, catchError, EMPTY } from 'rxjs';
 import { SystemApiService } from 'src/app/services/system.service';
 import { LoadingService } from 'src/app/services/loading.service';
 import { LocalStorageService } from 'src/app/local-storage.service';
@@ -41,7 +41,7 @@ export class ScoreboardComponent implements OnInit, OnDestroy {
           since: (Date.now() / 1000) - entry.ntime
         }))),
         map(data => this.sortData(data, this.sortField, this.sortDirection)),
-        finalize(() => this.loadingService.loading$.next(false))
+        catchError(() => EMPTY)
       )),
       shareReplay({refCount: true, bufferSize: 1}),
       takeUntil(this.destroy$)
@@ -80,7 +80,7 @@ export class ScoreboardComponent implements OnInit, OnDestroy {
   }
 
   ngOnInit() {
-    this.loadingService.loading$.next(true);
+    // Polling is background work; do not take the global UI lock.
   }
 
   ngOnDestroy() {

@@ -418,11 +418,14 @@ export class SystemApiService {
   private otaUpdate(file: File | Blob, url: string): Observable<HttpEvent<string>> {
     return new Observable<HttpEvent<string>>((subscriber) => {
       const reader = new FileReader();
+      let upload: import('rxjs').Subscription | undefined;
+      reader.onerror = () => subscriber.error(new Error('Could not read update file'));
+      reader.onabort = () => subscriber.error(new Error('File read aborted'));
 
       reader.onload = (event: any) => {
         const fileContent = event.target.result;
 
-        this.httpClient.post(url, fileContent, {
+        upload = this.httpClient.post(url, fileContent, {
           reportProgress: true,
           observe: 'events',
           responseType: 'text',
@@ -442,6 +445,11 @@ export class SystemApiService {
         });
       };
       reader.readAsArrayBuffer(file);
+      return () => {
+        reader.onload = reader.onerror = reader.onabort = null;
+        if (reader.readyState === FileReader.LOADING) reader.abort();
+        upload?.unsubscribe();
+      };
     });
   }
 

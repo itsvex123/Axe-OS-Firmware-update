@@ -1,5 +1,5 @@
 import { Component, OnInit, ViewChild, Input, OnDestroy, ElementRef, HostListener, effect, NgZone, ChangeDetectionStrategy, ChangeDetectorRef } from '@angular/core';
-import { map, Observable, shareReplay, Subscription, switchMap, tap, first, Subject, takeUntil, BehaviorSubject, filter, combineLatest, catchError, of, startWith } from 'rxjs';
+import { map, Observable, shareReplay, Subscription, switchMap, tap, first, Subject, takeUntil, BehaviorSubject, filter, combineLatest, catchError, of, startWith, timeout } from 'rxjs';
 import { HttpErrorResponse } from '@angular/common/http';
 import { getHttpErrorMessage } from 'src/app/utils/error-handler';
 import { isFrequencyLow } from 'src/app/utils/common-functions';
@@ -219,7 +219,7 @@ export class HomeComponent implements OnInit, OnDestroy {
     private titleService: Title,
     private loadingService: LoadingService,
     private toastr: ToastrService,
-    private liveDataService: LiveDataService,
+    public liveDataService: LiveDataService,
     private shareRejectReasonsService: ShareRejectionExplanationService,
     private storageService: LocalStorageService,
     private dashboardEditService: DashboardEditService,
@@ -269,7 +269,7 @@ export class HomeComponent implements OnInit, OnDestroy {
       });
 
     this.pageDefaultTitle = this.titleService.getTitle();
-    this.loadingService.loading$.next(true);
+
 
     let dataSources = this.storageService.getItem(HOME_CHART_DATA_SOURCES);
     let parsedConfig: any = { chartY1Unit: 'hashrate', chartY2Unit: 'temperature' };
@@ -1071,9 +1071,7 @@ export class HomeComponent implements OnInit, OnDestroy {
         this.cd.markForCheck();
       });
 
-    this.info$.pipe(first(), takeUntil(this.destroy$)).subscribe(() => {
-      this.loadingService.loading$.next(false);
-    });
+    this.info$.pipe(first(), timeout(5000), this.loadingService.lockUIUntilComplete(), takeUntil(this.destroy$), catchError(() => of(null))).subscribe();
 
     this.quickLink$ = this.info$.pipe(
       map(info => {
@@ -1242,6 +1240,8 @@ export class HomeComponent implements OnInit, OnDestroy {
     return info.power / (hashrate / 1_000);
   }
 
+  public hasFiniteErrorRate(value: number | null | undefined): boolean { return typeof value === 'number' && Number.isFinite(value); }
+
   public getNetworkDifficultyPercentage(info: ISystemInfo): string {
     if (!info.networkDifficulty || info.networkDifficulty === 0) return '0';
     const percentage = (info.bestDiff / info.networkDifficulty) * 100;
@@ -1251,7 +1251,7 @@ export class HomeComponent implements OnInit, OnDestroy {
 
   public getHeatmapLightness(domainHashrate: number, expectedHashrate: number): string {
     const expected = expectedHashrate || 1;
-    const ratio = Math.max(0, Math.min(2, (domainHashrate / expected) * this.asicsAmount) * this.asicDomainsAmount);
+    const ratio = Math.max(0, Math.min(2, (domainHashrate / expected) * this.asicsAmount * this.asicDomainsAmount));
     const deviation = isNaN(ratio) ? 1 : Math.abs(ratio - 1);  // 0 = perfect, 1 = 100% off
     const t = 1 - Math.pow(1 - deviation, 1.5); // Exponent controls graduality
 

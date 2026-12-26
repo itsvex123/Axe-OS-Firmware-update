@@ -156,6 +156,16 @@ void stratum_v1_transport_guard_interrupt_work(stratum_v1_transport_guard_t *gua
     pthread_mutex_unlock(&guard->lock);
 }
 
+// Voluntary fresh channel request only for the exact, idle work epoch.
+bool stratum_v1_transport_guard_interrupt_idle_work(stratum_v1_transport_guard_t *guard, uint32_t generation)
+{
+    pthread_mutex_lock(&guard->lock);
+    bool idle = !guard->senders && stratum_v1_transport_guard_matches_locked(guard, generation);
+    if (idle) interrupt_locked(guard);
+    pthread_mutex_unlock(&guard->lock);
+    return idle;
+}
+
 void stratum_v1_transport_guard_retire(stratum_v1_transport_guard_t *guard)
 {
     pthread_mutex_lock(&guard->lock);

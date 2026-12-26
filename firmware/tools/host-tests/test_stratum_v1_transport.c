@@ -68,6 +68,7 @@ int main(void) {
     atomic_store(&finish_share,0);
     pthread_create(&a,NULL,share,NULL);
     while (!atomic_load(&in_share)) { struct timespec ts={0,1000000}; nanosleep(&ts,NULL); }
+    assert(!stratum_v1_transport_guard_interrupt_idle_work(&guard,second_generation));
     pthread_create(&b,NULL,interrupt_pool,NULL);
     while (!atomic_load(&interrupting)) { struct timespec ts={0,1000000}; nanosleep(&ts,NULL); }
     assert(atomic_load(&closes)==1 && atomic_load(&destroys)==1);
@@ -81,6 +82,14 @@ int main(void) {
     stratum_v1_transport_guard_unlock(&guard);
     stratum_v1_transport_guard_retire(&guard);
     assert(atomic_load(&closes)==2 && atomic_load(&destroys)==2);
+    stratum_v1_transport_guard_lock(&guard);
+    stratum_v1_transport_guard_publish_locked(&guard,(void *)42);
+    uint32_t third_generation = stratum_v1_transport_guard_generation_locked(&guard);
+    stratum_v1_transport_guard_unlock(&guard);
+    assert(!stratum_v1_transport_guard_interrupt_idle_work(&guard,second_generation));
+    assert(stratum_v1_transport_guard_interrupt_idle_work(&guard,third_generation));
+    assert(!stratum_v1_transport_guard_job_matches(&guard,third_generation));
+    stratum_v1_transport_guard_retire(&guard);
     puts("PASS: connect publish, in-flight share vs teardown, pool interrupt, repeated retire/reconnect");
     return 0;
 }

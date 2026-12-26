@@ -1,10 +1,10 @@
 @if (isVisible) {
   <div class="modal-backdrop" (click)="closable ? isVisible = false : null"></div>
-  <div class="modal card">
+  <div class="modal card" role="dialog" aria-modal="true" [attr.aria-label]="headline || 'Dialog'" (keydown.escape)="closable ? isVisible = false : null">
     <header class="flex justify-between items-center p-3 pb-5">
       <h2 class="m-0">{{headline}}</h2>
       @if (closable) {
-        <button class="btn btn-secondary border-none p-2" (click)="isVisible = false">
+        <button type="button" aria-label="Close dialog" class="btn btn-secondary border-none p-2" (click)="isVisible = false">
           <i class="pi pi-times"></i>
         </button>
       }

@@ -1,5 +1,5 @@
-import { Component, ViewChild, ElementRef } from '@angular/core';
-import { Observable, map } from 'rxjs';
+import { Component, ViewChild, ElementRef, OnDestroy } from '@angular/core';
+import { Observable, map, Subject, takeUntil } from 'rxjs';
 import { HttpErrorResponse, HttpEventType } from '@angular/common/http';
 import { getHttpErrorMessage } from 'src/app/utils/error-handler';
 import { ToastrService } from 'ngx-toastr';
@@ -18,7 +18,8 @@ const IGNORE_RELEASE_CHECK_WARNING = 'IGNORE_RELEASE_CHECK_WARNING';
     styleUrls: ['./update.component.scss'],
     standalone: false
 })
-export class UpdateComponent {
+export class UpdateComponent implements OnDestroy {
+  private destroy$ = new Subject<void>();
 
   public firmwareUpdateProgress: number = 0;
   public websiteUpdateProgress: number = 0;
@@ -59,7 +60,7 @@ export class UpdateComponent {
     this.info$ = this.liveDataService.info$;
 
     // Reload page if firmware version changes
-    this.liveDataService.info$.subscribe(info => {
+    this.liveDataService.info$.pipe(takeUntil(this.destroy$)).subscribe(info => {
       if (this.currentVersion === undefined) {
         this.currentVersion = info.version;
       } else if (info.version !== this.currentVersion) {
@@ -68,12 +69,14 @@ export class UpdateComponent {
     });
 
     // Reload page when device comes back online after a successful update
-    this.liveDataService.connected$.subscribe(connected => {
+    this.liveDataService.connected$.pipe(takeUntil(this.destroy$)).subscribe(connected => {
       if (connected && this.updateStatus === 'success') {
         window.location.reload();
       }
     });
   }
+
+  ngOnDestroy(): void { this.destroy$.next(); this.destroy$.complete(); }
 
   onFileSelected(event: Event, target: 'websiteUpload' | 'firmwareUpload') {
     const input = event.target as HTMLInputElement;
@@ -92,8 +95,8 @@ export class UpdateComponent {
       this.firmwareUpload.nativeElement.value = '';
     }
 
-    if (file.name != 'esp-miner.bin') {
-      this.toastrService.error('Incorrect file, looking for esp-miner.bin.');
+    if (!/^esp-miner(?:\s*\([^)]*\))?\.bin$/i.test(file.name) || file.size > 4 * 1024 * 1024 || file.size < 24) {
+      this.toastrService.error('Expected an ESP-Miner OTA binary of at most 4 MiB.');
       return;
     }
 
@@ -121,12 +124,12 @@ export class UpdateComponent {
           else if (event instanceof HttpErrorResponse)
           {
             this.updateStatus = 'error';
-            this.updateMessage = getHttpErrorMessage(event);
+            this.updateMessage = this.updateError(event);
           }
         },
         error: (err) => {
           this.updateStatus = 'error';
-          this.updateMessage = getHttpErrorMessage(err);
+          this.updateMessage = this.updateError(err);
         },
         complete: () => {
           this.firmwareUpdateProgress = 0;
@@ -168,12 +171,12 @@ export class UpdateComponent {
           else if (event instanceof HttpErrorResponse)
           {
             this.updateStatus = 'error';
-            this.updateMessage = getHttpErrorMessage(event);
+            this.updateMessage = this.updateError(event);
           }
         },
         error: (err) => {
           this.updateStatus = 'error';
-          this.updateMessage = getHttpErrorMessage(err);
+          this.updateMessage = this.updateError(err);
         },
         complete: () => {
           this.websiteUpdateProgress = 0;
@@ -220,14 +223,18 @@ export class UpdateComponent {
     this.localStorageService.setBool(IGNORE_RELEASE_CHECK_WARNING, true);
   }
 
+  private updateError(err: HttpErrorResponse): string {
+    return err.status === 403 ? 'Update locked. Press BOOT briefly, then retry within 120 seconds.' : getHttpErrorMessage(err);
+  }
+
   public switchPartition(label: string): void {
-    if (confirm(`Set ${label} as the next boot partition? The device will restart to apply this change.`)) {
+    if (confirm(`Set ${label} as the next boot partition? Press BOOT briefly first; activation must be requested within 120 seconds. The device will restart to apply this change.`)) {
       this.systemService.switchBootPartition(label).subscribe({
         next: (resp) => {
           this.toastrService.success(resp.message);
         },
         error: (err) => {
-          this.toastrService.error(err.error?.message || err.message || 'Failed to switch partition');
+          this.toastrService.error(err.status === 403 ? this.updateError(err) : (err.error?.message || err.message || 'Failed to switch partition'));
         }
       });
     }

@@ -24,8 +24,8 @@ typedef struct __attribute__((__packed__))
 } BM1368_job;
 
 uint8_t BM1368_init(GlobalState * GLOBAL_STATE);
-void BM1368_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job);
-void BM1368_set_version_mask(uint32_t version_mask);
+bool BM1368_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job);
+bool BM1368_set_version_mask(uint32_t version_mask);
 int BM1368_set_max_baud(void);
 float BM1368_send_hash_frequency(float frequency);
 task_result * BM1368_process_work(GlobalState * GLOBAL_STATE);

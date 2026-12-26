@@ -155,15 +155,7 @@ export class LayoutService {
             root.classList.add('dark-mode');
         }
 
-        // Load theme settings from NVS
-        this.themeService.getThemeSettings().subscribe(
-            settings => {
-                if (settings && settings.primaryColor) {
-                    root.style.setProperty('--color-primary', settings.primaryColor);
-                }
-            },
-            error => console.error('Error loading accent colors:', error)
-        );
+        // The constructor owns the singleton theme settings subscription.
     }
 
     changeScale(value: number) {

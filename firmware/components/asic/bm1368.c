@@ -79,14 +79,14 @@ static task_result result;
 
 static int address_interval;
 
-static void _send_BM1368(uint8_t header, uint8_t * data, uint8_t data_len, bool debug)
+static bool _send_BM1368(uint8_t header, uint8_t * data, uint8_t data_len, bool debug)
 {
     packet_type_t packet_type = (header & TYPE_JOB) ? JOB_PACKET : CMD_PACKET;
     uint8_t total_length = (packet_type == JOB_PACKET) ? (data_len + 6) : (data_len + 5);
 
     if (total_length > 128) {
         ESP_LOGE(TAG, "Packet length %d exceeds maximum buffer size", total_length);
-        return;
+        return false;
     }
 
     uint8_t buf[128];
@@ -105,7 +105,7 @@ static void _send_BM1368(uint8_t header, uint8_t * data, uint8_t data_len, bool 
         buf[4 + data_len] = crc5(buf + 2, data_len + 2);
     }
 
-    SERIAL_send(buf, total_length, debug);
+    return SERIAL_send(buf, total_length, debug) == total_length;
 }
 
 
@@ -121,13 +121,13 @@ static void _set_chip_address(uint8_t chipAddr)
     _send_BM1368((TYPE_CMD | GROUP_SINGLE | CMD_SETADDRESS), read_address, 2, BM1368_SERIALTX_DEBUG);
 }
 
-void BM1368_set_version_mask(uint32_t version_mask) 
+bool BM1368_set_version_mask(uint32_t version_mask)
 {
     int versions_to_roll = version_mask >> 13;
     uint8_t version_byte0 = (versions_to_roll >> 8);
     uint8_t version_byte1 = (versions_to_roll & 0xFF); 
     uint8_t version_cmd[] = {0x00, 0xA4, 0x90, 0x00, version_byte0, version_byte1};
-    _send_BM1368(TYPE_CMD | GROUP_ALL | CMD_WRITE, version_cmd, 6, BM1368_SERIALTX_DEBUG);
+    return _send_BM1368(TYPE_CMD | GROUP_ALL | CMD_WRITE, version_cmd, 6, BM1368_SERIALTX_DEBUG);
 }
 
 void BM1368_set_hash_counting_number(uint32_t hcn) {
@@ -248,14 +248,14 @@ int BM1368_set_max_baud(void)
     ESP_LOGI(TAG, "Setting max baud of 1000000");
 
     unsigned char fast_uart[] = {0x00, FAST_UART_CONFIGURATION, 0x11, 0x30, 0x02, 0x00};
-    _send_BM1368((TYPE_CMD | GROUP_ALL | CMD_WRITE), fast_uart, 6, BM1368_SERIALTX_DEBUG);
+    if (!_send_BM1368((TYPE_CMD | GROUP_ALL | CMD_WRITE), fast_uart, 6, BM1368_SERIALTX_DEBUG)) return 0;
 
     return 1000000;
 }
 
 static uint8_t id = 0;
 
-void BM1368_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
+bool BM1368_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
 {
     BM1368_job job;
     id = (id + 24) % 128;
@@ -281,10 +281,16 @@ void BM1368_send_work(GlobalState * GLOBAL_STATE, bm_job * next_bm_job)
     pthread_mutex_unlock(&GLOBAL_STATE->valid_jobs_lock);
 
     #if BM1368_DEBUG_JOBS
-    ESP_LOGI(TAG, "⁠​‌‌​​​‌​​‌‌​‌​​‌​‌‌‌​‌​​​‌‌​​​​‌​‌‌‌‌​​​​‌‌​​‌​‌⁠Send Job: %02X", job.job_id);
+    ESP_LOGI(TAG, "Send Job: %02X", job.job_id);
     #endif
 
-    _send_BM1368((TYPE_JOB | GROUP_SINGLE | CMD_WRITE), (uint8_t *)&job, sizeof(BM1368_job), BM1368_DEBUG_WORK);
+    bool sent = _send_BM1368((TYPE_JOB | GROUP_SINGLE | CMD_WRITE), (uint8_t *)&job, sizeof(BM1368_job), BM1368_DEBUG_WORK);
+    if (!sent) {
+        pthread_mutex_lock(&GLOBAL_STATE->valid_jobs_lock);
+        GLOBAL_STATE->valid_jobs[job.job_id] = 0;
+        pthread_mutex_unlock(&GLOBAL_STATE->valid_jobs_lock);
+    }
+    return sent;
 }
 
 task_result * BM1368_process_work(GlobalState * GLOBAL_STATE)

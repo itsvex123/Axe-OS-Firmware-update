@@ -66,6 +66,15 @@ bool share_sender_try_handoff(GlobalState *state, bool current_is_v2)
     pthread_mutex_unlock(&state->valid_jobs_lock);
     return ok;
 }
+bool share_sender_request_fresh_standard(GlobalState *state, uint32_t generation)
+{
+    pthread_mutex_lock(&state->valid_jobs_lock);
+    bool ok = !atomic_load_explicit(&classifying, memory_order_acquire) &&
+        !share_sender_candidate_busy() &&
+        stratum_v1_transport_guard_interrupt_idle_work(&state->v2_transport_guard, generation);
+    pthread_mutex_unlock(&state->valid_jobs_lock);
+    return ok;
+}
 bool share_sender_enqueue_control(uint32_t session, int id, bool version)
 {
     v1_control c = {.session = session, .id = id, .version = version};

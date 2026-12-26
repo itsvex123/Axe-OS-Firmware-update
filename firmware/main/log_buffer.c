@@ -263,6 +263,42 @@ uint64_t log_buffer_get_stdout_dropped_bytes(void)
     return 0;
 }
 
+// Resolve absolute cursor once, then scan at most two contiguous spans.
+static size_t first_complete_line(size_t offset, size_t len)
+{
+    size_t first = LOG_BUFFER_SIZE - offset;
+    if (first > len) first = len;
+    const char *hit = memchr(s_buffer + offset, '\n', first);
+    if (hit) return (size_t)(hit - (s_buffer + offset)) + 1;
+    if (first < len) {
+        hit = memchr(s_buffer, '\n', len - first);
+        if (hit) return first + (size_t)(hit - s_buffer) + 1;
+    }
+    return 0;
+}
+
+static size_t last_complete_span(const char *buf, size_t len)
+{
+    // Most log chunks end near a newline. Search from the end rather
+    // than serially inspecting every byte under the logging mutex.
+    while (len > 0) {
+        if (buf[len - 1] == '\n') return len;
+        --len;
+    }
+    return 0;
+}
+
+static size_t last_complete_line(size_t offset, size_t len)
+{
+    size_t first = LOG_BUFFER_SIZE - offset;
+    if (first > len) first = len;
+    if (first < len) {
+        size_t tail = last_complete_span(s_buffer, len - first);
+        if (tail) return first + tail;
+    }
+    return last_complete_span(s_buffer + offset, first);
+}
+
 size_t log_buffer_read_absolute(uint64_t *abs_pos, char *dest, size_t max_len)
 {
     if (s_log_mutex == NULL || abs_pos == NULL || dest == NULL || max_len == 0) {
@@ -290,29 +326,19 @@ size_t log_buffer_read_absolute(uint64_t *abs_pos, char *dest, size_t max_len)
         size_t available_scan = (size_t)(total - req_pos);
         if (available_scan > 4096) available_scan = 4096;
 
-        for (size_t i = 0; i < available_scan; i++) {
-            if (s_buffer[(req_pos + i) % LOG_BUFFER_SIZE] == '\n') {
-                req_pos += i + 1;
-                break;
-            }
-        }
+        req_pos += first_complete_line(req_pos % LOG_BUFFER_SIZE, available_scan);
     }
 
     size_t available = (size_t)(total - req_pos);
     size_t to_read = (available < max_len) ? available : max_len;
 
     if (to_read > 0) {
-        size_t newline_idx = 0;
-        for (size_t i = 0; i < to_read; i++) {
-            if (s_buffer[(req_pos + i) % LOG_BUFFER_SIZE] == '\n') {
-                newline_idx = i + 1; // last complete line in the chunk
-            }
-        }
+        size_t read_offset = req_pos % LOG_BUFFER_SIZE;
+        size_t newline_idx = last_complete_line(read_offset, to_read);
         if (newline_idx > 0) {
             to_read = newline_idx;
         }
 
-        size_t read_offset = req_pos % LOG_BUFFER_SIZE;
         size_t till_end = LOG_BUFFER_SIZE - read_offset;
 
         if (to_read <= till_end) {

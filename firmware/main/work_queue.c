@@ -17,6 +17,7 @@ void work_item_free(void *ptr)
 #include <stdlib.h>
 #include <time.h>
 #include <errno.h>
+#include <string.h>
 
 void queue_init(work_queue *queue)
 {
@@ -123,10 +124,17 @@ static void *take_timed(work_queue *queue, int timeout_ms, unsigned *skipped, vo
 
     // Choose the newest queued job in the same lock acquisition as the wait.
     // Destructors run after unlocking, so a producer can publish immediately.
-    while (skipped && queue->count > 1) {
-        discard[(*skipped)++] = queue->buffer[queue->head];
-        queue->head = (queue->head + 1) % QUEUE_SIZE;
-        queue->count--;
+    if (skipped && queue->count > 1) {
+        // Copy the superseded span in at most two contiguous chunks. Do
+        // not update the shared ring counters for every discarded item.
+        unsigned n = (unsigned)queue->count - 1;
+        unsigned first = QUEUE_SIZE - (unsigned)queue->head;
+        if (first > n) first = n;
+        memcpy(discard, queue->buffer + queue->head, first * sizeof(*discard));
+        if (n > first) memcpy(discard + first, queue->buffer, (n - first) * sizeof(*discard));
+        *skipped = n;
+        queue->head = (queue->head + n) % QUEUE_SIZE;
+        queue->count = 1;
     }
     void *next_work = queue->buffer[queue->head];
     queue->head = (queue->head + 1) % QUEUE_SIZE;

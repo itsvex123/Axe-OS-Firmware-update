@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -200,7 +201,8 @@ typedef struct GlobalState
     struct sv2_conn *sv2_conn;
     struct sv2_noise_ctx *sv2_noise_ctx;
 
-    bool ASIC_initalized;
+    atomic_bool ASIC_initalized;
+    atomic_uint_least32_t asic_init_generation;
     bool psram_is_available;
     bool filesystem_is_available;
 

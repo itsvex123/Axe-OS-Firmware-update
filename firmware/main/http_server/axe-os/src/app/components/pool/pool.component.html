@@ -208,6 +208,9 @@
                       [id]="'stratumV2AuthorityPubkey_' + poolControl.get('id')?.value"
                       formControlName="stratumV2AuthorityPubkey"
                       placeholder="Enter base58-encoded authority public key (optional, e.g., 9auqWEzQ...)" />
+                    @if (poolControl.errors?.['missingAuthorityKey']) {
+                      <small class="block text-red-500 mt-1">An authority key is required when authentication is enabled.</small>
+                    }
                     @if (poolControl.get('stratumV2AuthorityPubkey')?.errors?.['invalidBase58']) {
                       <small class="block text-red-500 mt-1">
                         Invalid base58 string. Only base58 characters allowed (no 0, O, I, l).

@@ -1,6 +1,6 @@
 import { CanActivateFn, Router } from '@angular/router';
 import { inject } from '@angular/core';
-import { Observable, map, catchError, of, take } from 'rxjs';
+import { Observable, map, catchError, of, take, timeout } from 'rxjs';
 import { LiveDataService } from '../services/live-data.service';
 
 export const ApModeGuard: CanActivateFn = (): Observable<boolean> => {
@@ -8,6 +8,7 @@ export const ApModeGuard: CanActivateFn = (): Observable<boolean> => {
   const router = inject(Router);
 
   return liveDataService.info$.pipe(
+    timeout(5000),
     take(1),
     map(info => {
       if (info.apEnabled) {

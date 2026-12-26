@@ -16,6 +16,8 @@ typedef struct{size_t content_len;}httpd_req_t;typedef struct{size_t size;}esp_p
 #define ESP_LOGI(...) ((void)0)
 static struct{struct{bool is_firmware_update;char firmware_update_filename[20],firmware_update_status[20];}SYSTEM_MODULE;}state;
 static __typeof__(state)*GLOBAL_STATE=&state;
+static bool ota_locked;
+static bool input_ota_unlocked(void){return !ota_locked;}
 static int denied,mode,missing,begin_fail,write_fail,end_fail,boot_fail,abort_count,begin_count,end_count,boot_count,restarts,reset_www,rx_calls,rx_fail,rx_timeout,transient;
 static int64_t clock_us, read_duration_us;
 static int64_t esp_timer_get_time(void){return clock_us;}

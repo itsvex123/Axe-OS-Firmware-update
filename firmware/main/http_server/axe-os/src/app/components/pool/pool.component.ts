@@ -6,7 +6,7 @@ import { ToastrService } from 'ngx-toastr';
 import { LoadingService } from 'src/app/services/loading.service';
 import { SystemApiService } from 'src/app/services/system.service';
 import { LiveDataService } from 'src/app/services/live-data.service';
-import { first } from 'rxjs';
+import { first, startWith, forkJoin, of, catchError, map, switchMap } from 'rxjs';
 
 interface ITlsOption {
   value: number;
@@ -76,7 +76,7 @@ export class PoolComponent implements OnInit {
   ) { }
 
   ngOnInit(): void {
-    this.liveDataService.info$
+    (this.uri ? this.systemService.getInfo(this.uri) : this.liveDataService.info$)
       .pipe(first(), this.loadingService.lockUIUntilComplete())
       .subscribe(info => {
         this.asicModel = info.ASICModel || '';
@@ -223,7 +223,7 @@ export class PoolComponent implements OnInit {
 
   setupTlsValidationForIndex(index: number) {
     const poolGroup = this.poolsArray.at(index) as FormGroup;
-    poolGroup.get('stratumTLS')?.valueChanges.subscribe(value => {
+    poolGroup.get('stratumTLS')?.valueChanges.pipe(startWith(poolGroup.get('stratumTLS')?.value)).subscribe(value => {
       const certControl = poolGroup.get('stratumCert');
       if (value === 2) {
         certControl?.setValidators([
@@ -233,9 +233,10 @@ export class PoolComponent implements OnInit {
       } else {
         certControl?.clearValidators();
       }
-      certControl?.updateValueAndValidity();
+      certControl?.updateValueAndValidity({ emitEvent: false });
     });
-    poolGroup.get('stratumTLS')?.updateValueAndValidity();
+    poolGroup.addValidators(group => group.get('stratumProtocol')?.value === 'SV2' && group.get('stratumV2RequireAuth')?.value && !group.get('stratumV2AuthorityPubkey')?.value?.trim() ? { missingAuthorityKey: true } : null);
+    poolGroup.updateValueAndValidity();
   }
 
   private getFirstAvailableId(): number {
@@ -255,6 +256,7 @@ export class PoolComponent implements OnInit {
   addPool() {
     if (this.poolsArray.length < 8) {
       const nextId = this.getFirstAvailableId();
+      this.pendingDeletePoolIds = this.pendingDeletePoolIds.filter(id => id !== nextId);
       const poolGroup = this.fb.group({
         id: [nextId],
         stratumProtocol: ['SV1'],
@@ -306,7 +308,7 @@ export class PoolComponent implements OnInit {
     }
 
     this.poolsArray.removeAt(index);
-    this.pendingDeletePoolIds.push(id);
+    if (!this.pendingDeletePoolIds.includes(id)) this.pendingDeletePoolIds.push(id);
     this.form.markAsDirty();
 
     if (this.activeCardIndex === index) {
@@ -323,29 +325,32 @@ export class PoolComponent implements OnInit {
   }
 
   public updateSystem() {
+    if (!this.form?.valid) return;
     const form = this.form.getRawValue();
 
     const restartAlreadyPending = this.savedChanges;
+    const target = this.uri;
 
-    this.systemService.updateSystem(this.uri, form)
+    this.systemService.updateSystem(target, form)
       .pipe(this.loadingService.lockUIUntilComplete())
       .subscribe({
         next: () => {
-          const deleteRequests = this.pendingDeletePoolIds.map(id => this.systemService.deletePool(this.uri, id));
+          const ids = this.pendingDeletePoolIds.filter(id => !this.poolsArray.controls.some(c => c.get('id')?.value === id));
+          this.pendingDeletePoolIds = ids;
+          const deleteRequests = ids.map(id => this.systemService.deletePool(target, id).pipe(map(() => ({ id, ok: true })), catchError(() => of({ id, ok: false }))));
           if (deleteRequests.length > 0) {
-            import('rxjs').then(({ forkJoin }) => {
-              forkJoin(deleteRequests)
+            forkJoin(deleteRequests)
                 .pipe(this.loadingService.lockUIUntilComplete())
                 .subscribe({
-                  next: () => {
-                    this.onSaveSuccess();
-                  },
-                  error: (err: HttpErrorResponse) => {
-                    this.toastr.error(`Saved settings, but failed to delete cleared pools: ${err.message}`);
-                    this.onSaveSuccess();
+                  next: results => {
+                    this.pendingDeletePoolIds = results.filter(r => !r.ok).map(r => r.id);
+                    if (this.pendingDeletePoolIds.length) {
+                      this.savedChanges = true;
+                      this.form.markAsDirty();
+                      this.toastr.error('Settings saved, but some pool removals failed. Save again to retry.');
+                    } else this.onSaveSuccess();
                   }
                 });
-            });
           } else {
             this.onSaveSuccess();
           }
@@ -408,11 +413,15 @@ export class PoolComponent implements OnInit {
       { prefix: 'stratum+ssl://', tlsMode: true }
     ] as const;
 
-    let isTlsMode = 0;
+    let isTlsMode = Number(tlsControl.value) || 0;
     const matched = prefixes.find(({ prefix }) => urlValue.startsWith(prefix));
     if (matched) {
       urlValue = urlValue.slice(matched.prefix.length);
-      isTlsMode = +matched.tlsMode;
+      if (!matched.tlsMode && isTlsMode !== 0) {
+        this.toastr.warning('TLS retained. Select No TLS explicitly if you intend to disable encryption.');
+      } else if (matched.tlsMode && isTlsMode === 0) {
+        isTlsMode = 1;
+      }
     }
 
     const { cleanUrl, port } = this.extractPort(urlValue);
@@ -431,10 +440,11 @@ export class PoolComponent implements OnInit {
     if (fileInput.files && fileInput.files.length > 0) {
       const file = fileInput.files[0];
       const reader = new FileReader();
+      const poolGroup = this.poolsArray.at(index);
 
       reader.onload = () => {
         const fileContent = reader.result as string;
-        const poolGroup = this.poolsArray.at(index);
+        if (!this.poolsArray.controls.includes(poolGroup)) { fileInput.value = ''; return; }
         poolGroup.get('stratumCert')?.setValue(fileContent);
         poolGroup.get('stratumCert')?.markAsDirty();
 

@@ -3,4 +3,7 @@
 
 esp_err_t input_init(void (*button_short_clicked_cb)(void), void (*button_long_pressed_cb)(void));
 
+#include <stdbool.h>
+bool input_ota_unlocked(void);
+
 #endif /* INPUT_H_ */

@@ -3,6 +3,7 @@
 </ng-template>
 
 @if (info$ | async; as info) {
+  <div class="text-xs text-secondary mb-2" role="status">Telemetry transport: {{ (liveDataService.connected$ | async) ? 'Live WebSocket' : 'HTTP polling / reconnecting' }}</div>
   @for (message of messages; track message.type) {
     <div class="flex items-center justify-center gap-2 p-4 rounded-lg border w-full mb-3 text-center"
       [style.background-color]="'var(--color-message-' + message.severity + '-bg)'"
@@ -56,7 +57,7 @@
                   <tbody>
                     <tr>
                       <td class="p-0 text-center leading-none">
-                        @if (info.errorPercentage != null) { {{info.errorPercentage | number: '1.2-2'}}% } @else { — }
+                        @if (hasFiniteErrorRate(info.errorPercentage)) { {{info.errorPercentage | number: '1.2-2'}}% } @else { Unknown }
                       </td>
                       @if (info.expectedHashrate) {
                         <td class="p-0 pl-3 text-center leading-none whitespace-nowrap">

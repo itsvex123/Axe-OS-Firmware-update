@@ -54,6 +54,7 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
   public selectVoltageOptions: SelectOption[] = [];
 
   private destroy$ = new Subject<void>();
+  private targetChanged$ = new Subject<void>();
 
   public displays = ["NONE", "SSD1306 (128x32)", "SSD1309 (128x64)", "SH1107 (64x128)", "SH1107 (128x128)"];
   public rotations = [0, 90, 180, 270];
@@ -69,60 +70,37 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
     private loadingService: LoadingService,
     private route: ActivatedRoute,
   ) {
-    // Check URL parameter for settings unlock
-    this.route.queryParams.subscribe(params => {
-      const urlOcParam = params['oc'] !== undefined;
-      if (urlOcParam) {
-        // If ?oc is in URL, enable overclock and save to NVS
-        this.settingsUnlocked = true;
-        this.saveOverclockSetting(1);
-        console.log(
-          '🎉 The ancient seals have been broken!\n' +
-          '⚡ Unlimited power flows through your miner...\n' +
-          '🔧 You can now set custom frequency and voltage values.\n' +
-          '⚠️ Remember: with great power comes great responsibility!'
-        );
-      } else {
-        // If ?oc is not in URL, check NVS setting (will be loaded in ngOnInit)
-        console.log('🔒 Here be dragons! Advanced settings are locked for your protection. \n' +
-          'Only the bravest miners dare to venture forth... \n' +
-          'If you wish to unlock dangerous overclocking powers, add: %c?oc',
-          'color: #ff4400; text-decoration: underline; cursor: pointer; font-weight: bold;',
-          'to the current URL'
-        );
-      }
-    });
-
     this.displayTimeoutControl = new FormControl();
-    this.displayTimeoutControl.valueChanges.pipe(pairwise()).subscribe(([prev, next]) => {
+    this.displayTimeoutControl.valueChanges.pipe(pairwise(), takeUntil(this.destroy$)).subscribe(([prev, next]) => {
       if (prev === next) {
         return;
       }
 
-      this.form.patchValue({ displayTimeout: DISPLAY_TIMEOUT_STEPS[next] });
-      this.form.controls['displayTimeout'].markAsDirty();
+      this.form?.patchValue({ displayTimeout: DISPLAY_TIMEOUT_STEPS[next] });
+      this.form?.controls['displayTimeout'].markAsDirty();
     });
 
     this.statsFrequencyControl = new FormControl();
-    this.statsFrequencyControl.valueChanges.pipe(pairwise()).subscribe(([prev, next]) => {
+    this.statsFrequencyControl.valueChanges.pipe(pairwise(), takeUntil(this.destroy$)).subscribe(([prev, next]) => {
       if (prev === next) {
         return;
       }
 
-      this.form.patchValue({ statsFrequency: STATS_FREQUENCY_STEPS[next] });
-      this.form.controls['statsFrequency'].markAsDirty();
+      this.form?.patchValue({ statsFrequency: STATS_FREQUENCY_STEPS[next] });
+      this.form?.controls['statsFrequency'].markAsDirty();
     });
   }
 
   private saveOverclockSetting(enabled: number) {
     const deviceUri = this.uri || '';
     this.systemService.updateSystem(deviceUri, { overclockEnabled: enabled })
+      .pipe(this.loadingService.lockUIUntilComplete(), takeUntil(this.destroy$), takeUntil(this.targetChanged$))
       .subscribe({
         next: () => {
-          console.log(`Overclock setting saved: ${enabled === 1 ? 'enabled' : 'disabled'}`);
+          if (deviceUri === this.uri) this.settingsUnlocked = enabled === 1;
         },
         error: (err) => {
-          console.error(`Failed to save overclock setting: ${getHttpErrorMessage(err, this.uri)}`);
+          this.toastr.error(`Failed to save overclock setting: ${getHttpErrorMessage(err, deviceUri)}`);
         }
       });
   }
@@ -133,12 +111,17 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
 
   ngOnChanges(changes: SimpleChanges): void {
     // When URI changes, reload the device settings
-    if (changes['uri'] && changes['uri'].currentValue && !changes['uri'].firstChange) {
+    if (changes['uri'] && !changes['uri'].firstChange) {
       this.loadDeviceSettings();
     }
   }
 
   private loadDeviceSettings(): void {
+    this.targetChanged$.next();
+    this.settingsUnlocked = false;
+    this.savedChanges = false;
+    this.formSubject.next(null);
+    this.form = undefined!;
     const deviceUri = this.uri || '';
 
     const info$ = deviceUri
@@ -152,7 +135,7 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
     })
     .pipe(
       this.loadingService.lockUIUntilComplete(),
-      takeUntil(this.destroy$)
+      takeUntil(this.destroy$), takeUntil(this.targetChanged$)
     )
     .subscribe(({ info, asic }) => {
       // Store the frequency and voltage options from the API
@@ -163,7 +146,8 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
       this.statsLimit = info.statsLimit || 720;
 
       // Check if overclock is enabled in NVS
-      if (info.overclockEnabled) {
+      this.settingsUnlocked = !!info.overclockEnabled;
+      if (this.settingsUnlocked) {
         this.settingsUnlocked = true;
         console.log(
           '🎉 Overclock mode is enabled from NVS settings!\n' +
@@ -199,16 +183,16 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
         this.updateSelectOptions();
 
         this.form.controls['frequency'].valueChanges.pipe(
-          takeUntil(this.destroy$)
+          takeUntil(this.destroy$), takeUntil(this.targetChanged$)
         ).subscribe(() => this.updateSelectOptions());
 
         this.form.controls['coreVoltage'].valueChanges.pipe(
-          takeUntil(this.destroy$)
+          takeUntil(this.destroy$), takeUntil(this.targetChanged$)
         ).subscribe(() => this.updateSelectOptions());
 
       this.form.controls['autofanspeed'].valueChanges.pipe(
         startWith(this.form.controls['autofanspeed'].value),
-        takeUntil(this.destroy$)
+        takeUntil(this.destroy$), takeUntil(this.targetChanged$)
       ).subscribe(autofanspeed => {
         if (autofanspeed) {
           this.form.controls['manualFanSpeed'].disable();
@@ -245,9 +229,11 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
   ngOnDestroy(): void {
     this.destroy$.next();
     this.destroy$.complete();
+    this.targetChanged$.complete();
   }
 
   public updateSystem() {
+    if (!this.formSubject.value || this.form.invalid) return;
     const form = this.form.getRawValue();
 
     if (form.stratumPassword === '*****') {
@@ -284,7 +270,7 @@ export class EditComponent implements OnInit, OnDestroy, OnChanges {
   }
 
   toggleOverclockMode(enable: boolean) {
-    this.settingsUnlocked = enable;
+    if (enable && !confirm(`Enable custom clock/voltage controls for ${this.uri || 'this miner'}? This does not change clock or voltage.`)) return;
     this.saveOverclockSetting(enable ? 1 : 0);
 
     if (enable) {

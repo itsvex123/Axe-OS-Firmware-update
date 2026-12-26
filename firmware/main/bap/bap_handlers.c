@@ -8,6 +8,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
+#include <errno.h>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs_config.h"
@@ -303,9 +305,11 @@ void BAP_handle_settings(const char *parameter, const char *value) {
     switch (param) {
         case BAP_PARAM_FREQUENCY:
             {
-                float target_frequency = atof(value);
+                char *end = NULL;
+                errno = 0;
+                float target_frequency = strtof(value, &end);
                 
-                if (target_frequency < 100.0f || target_frequency > 800.0f) {
+                if (errno || end == value || *end != '\0' || !isfinite(target_frequency) || target_frequency < 100.0f || target_frequency > 800.0f) {
                     ESP_LOGE(TAG, "Invalid frequency value: %.2f MHz (valid range: 100-800 MHz)", target_frequency);
                     BAP_send_message(BAP_CMD_ERR, parameter, "invalid_range");
                     return;
@@ -313,10 +317,8 @@ void BAP_handle_settings(const char *parameter, const char *value) {
                 
                 //ESP_LOGI(TAG, "Setting ASIC frequency to %.2f MHz", target_frequency);
                 
-                bap_global_state->POWER_MANAGEMENT_MODULE.frequency_value = target_frequency;
-
-                ASIC_set_frequency(bap_global_state);
-                ASIC_set_nonce_space(bap_global_state);
+                // Power supervisor applies queued configuration in safe order.
+                // Accessory task must never write ASIC controls directly.
 
                 //ESP_LOGI(TAG, "Frequency successfully set to %.2f MHz", target_frequency);
 
@@ -329,16 +331,19 @@ void BAP_handle_settings(const char *parameter, const char *value) {
 
         case BAP_PARAM_ASIC_VOLTAGE:
             {
-                uint16_t target_voltage_mv = (uint16_t)atoi(value);
+                char *end = NULL;
+                errno = 0;
+                long parsed_voltage = strtol(value, &end, 10);
 
-                if (target_voltage_mv < 700 || target_voltage_mv > 1400) {
-                    ESP_LOGE(TAG, "Invalid voltage value: %d mV (valid range: 700-1400 mV)", target_voltage_mv);
+                if (errno || end == value || *end != '\0' || parsed_voltage < 700 || parsed_voltage > 1400) {
+                    ESP_LOGE(TAG, "Invalid voltage value: %d mV (valid range: 700-1400 mV)", (int)parsed_voltage);
                     BAP_send_message(BAP_CMD_ERR, parameter, "invalid_range");
                     return;
                 }
 
                 //ESP_LOGI(TAG, "Setting ASIC voltage to %d mV", target_voltage_mv);
 
+                uint16_t target_voltage_mv = (uint16_t)parsed_voltage;
                 nvs_config_set_u16(NVS_CONFIG_ASIC_VOLTAGE, target_voltage_mv);
                 //ESP_LOGI(TAG, "Voltage successfully set to %d mV", target_voltage_mv);
 

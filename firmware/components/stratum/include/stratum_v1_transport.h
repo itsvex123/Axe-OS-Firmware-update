@@ -52,6 +52,7 @@ bool stratum_v1_transport_guard_job_matches(const stratum_v1_transport_guard_t *
                                             uint32_t generation);
 void stratum_v1_transport_guard_interrupt(stratum_v1_transport_guard_t *guard);
 void stratum_v1_transport_guard_interrupt_work(stratum_v1_transport_guard_t *guard, uint32_t generation);
+bool stratum_v1_transport_guard_interrupt_idle_work(stratum_v1_transport_guard_t *guard, uint32_t generation);
 void stratum_v1_transport_guard_retire(stratum_v1_transport_guard_t *guard);
 
 // Advance work epoch without replacing the connection. Requires guard lock.

@@ -1,4 +1,6 @@
 #include <stdlib.h>
+#include <math.h>
+#include <stdio.h>
 
 #include "esp_event.h"
 #include "esp_log.h"
@@ -25,6 +27,7 @@
 #include "device_config.h"
 #include "connect.h"
 #include "asic_reset.h"
+#include "vcore.h"
 #include "asic_init.h"
 #include "task_monitor.h"
 #include "filesystem.h"
@@ -161,21 +164,41 @@ void app_main(void)
     }
 
     esp_err_t system_init_ret = SYSTEM_init_peripherals(&GLOBAL_STATE);
-    
-    if (system_init_ret == ESP_OK) {
-        if (xTaskCreate(POWER_MANAGEMENT_task, "power management", 8192, (void *) &GLOBAL_STATE, 10, NULL) != pdPASS) {
-            ESP_LOGE(TAG, "Error creating power management task");
+    if (system_init_ret == ESP_OK && !GLOBAL_STATE.SELF_TEST_MODULE.is_active) {
+        float freq = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
+        uint16_t mv = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
+        if (!isfinite(freq) || freq < 50.0f || freq > 800.0f || mv < 700 || mv > 1600) {
+            ESP_LOGE(TAG, "Saved ASIC configuration is invalid");
+            system_init_ret = ESP_FAIL;
         }
-        if (!GLOBAL_STATE.SELF_TEST_MODULE.is_active) {
-            if (xTaskCreate(FAN_CONTROLLER_task, "fan_controller", 8192, (void *) &GLOBAL_STATE, 5, NULL) != pdPASS) {
-                ESP_LOGE(TAG, "Error creating fan controller task");
-            }
-        }
-    } else {
-        ESP_LOGE(TAG, "Critical peripheral initialization failure (%s). Entering degraded mode.",
-                 esp_err_to_name(system_init_ret));
     }
     
+    if (system_init_ret == ESP_OK) {
+        // Start the fan supervisor first. A missing protection task must
+        // prevent initialization of mining hardware.
+        if (!GLOBAL_STATE.SELF_TEST_MODULE.is_active &&
+            xTaskCreate(FAN_CONTROLLER_task, "fan_controller", 8192, (void *) &GLOBAL_STATE, 5, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "Error creating fan controller task");
+            system_init_ret = ESP_FAIL;
+        }
+        if (system_init_ret == ESP_OK &&
+            xTaskCreate(POWER_MANAGEMENT_task, "power management", 8192, (void *) &GLOBAL_STATE, 10, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "Error creating power management task");
+            system_init_ret = ESP_FAIL;
+        }
+    }
+    if (system_init_ret != ESP_OK) {
+        GLOBAL_STATE.SYSTEM_MODULE.hardware_fault = true;
+        snprintf(GLOBAL_STATE.SYSTEM_MODULE.hardware_fault_msg,
+                 sizeof(GLOBAL_STATE.SYSTEM_MODULE.hardware_fault_msg),
+                 "Critical safety initialization failed");
+        asic_hold_reset_low();
+        if (VCORE_is_initialized() && VCORE_set_voltage(&GLOBAL_STATE, 0.0f) != ESP_OK)
+            ESP_LOGE(TAG, "Failed to turn off regulator after startup error");
+        ESP_LOGE(TAG, "Critical peripheral or task initialization failure (%s). Mining disabled.",
+                 esp_err_to_name(system_init_ret));
+    }
+
     // Read version info (from SPIFFS if custom WWW is active)
     SYSTEM_init_versions(&GLOBAL_STATE);
 
@@ -236,7 +259,7 @@ void app_main(void)
         GLOBAL_STATE.stratum_protocol = STRATUM_PROTOCOL_V1;
     }
 
-    if (system_init_ret == ESP_OK) {
+    if (system_init_ret == ESP_OK && !GLOBAL_STATE.SYSTEM_MODULE.hardware_fault) {
         if (asic_initialize(&GLOBAL_STATE, ASIC_INIT_COLD_BOOT, 0) == 0) {
             if (!GLOBAL_STATE.SELF_TEST_MODULE.is_active) {
                 return;
@@ -251,9 +274,11 @@ void app_main(void)
             }
             if (xTaskCreate(create_jobs_task, "stratum miner", 8192, (void *) &GLOBAL_STATE, 20, NULL) != pdPASS) {
                 ESP_LOGE(TAG, "Error creating stratum miner task");
+                GLOBAL_STATE.SYSTEM_MODULE.hardware_fault = true;
             }
             if (xTaskCreate(ASIC_result_task, "asic result", 8192, (void *) &GLOBAL_STATE, 15, NULL) != pdPASS) {
                 ESP_LOGE(TAG, "Error creating asic result task");
+                GLOBAL_STATE.SYSTEM_MODULE.hardware_fault = true;
             }
 
             if (xTaskCreateWithCaps(hashrate_monitor_task, "hashrate monitor", 8192, (void *) &GLOBAL_STATE, 5, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {

@@ -67,10 +67,7 @@ export class NetworkEditComponent implements OnInit {
       delete form.wifiPass;
     }
 
-    // Trim SSID to remove any leading/trailing whitespace
-    if (form.ssid) {
-      form.ssid = form.ssid.trim();
-    }
+    // SSIDs are literal byte strings; leading and trailing spaces may be meaningful.
 
     this.systemService.updateSystem(this.uri, form)
       .pipe(this.loadingService.lockUIUntilComplete())
@@ -137,14 +134,14 @@ export class NetworkEditComponent implements OnInit {
 
           // Remove duplicate Network Names and show highest signal strength only
           const uniqueNetworks = poorNetworks.reduce((acc, network) => {
-            if (!acc[network.ssid] || acc[network.ssid].rssi < network.rssi) {
-              acc[network.ssid] = network;
+            if (!acc.has(network.ssid) || acc.get(network.ssid)!.rssi < network.rssi) {
+              acc.set(network.ssid, network);
             }
             return acc;
-          }, {} as { [key: string]: WifiNetwork });
+          }, new Map<string, WifiNetwork>());
 
           // Convert the object back to an array
-          const filteredNetworks = Object.values(uniqueNetworks);
+          const filteredNetworks = Array.from(uniqueNetworks.values());
 
           // Create dialog data
           const dialogData = filteredNetworks.map(n => ({
