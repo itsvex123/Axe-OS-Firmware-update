@@ -1,0 +1,87 @@
+<?xml version="1.0"?>
+<testsuite name="Chrome Headless 158.0.0.0 (Linux 0.0.0)" package="" timestamp="2026-12-26T01:56:38" id="0" hostname="ip-10-0-128-203" tests="75" errors="0" failures="0" time="1.295">
+  <properties>
+    <property name="browser.fullName" value="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36"/>
+  </properties>
+  <testcase name="WebSocketService should be created" time="0.012" classname="WebSocketService"/>
+  <testcase name="NetworkEditComponent should create" time="0.055" classname="NetworkEditComponent"/>
+  <testcase name="SettingsComponent should create" time="0.046" classname="SettingsComponent"/>
+  <testcase name="SwarmComponent does not guess a minimum for a legacy peer or hide higher-priority faults" time="0.258" classname="SwarmComponent"/>
+  <testcase name="SwarmComponent should create" time="0.131" classname="SwarmComponent"/>
+  <testcase name="SwarmComponent preserves actual zero hashrate rather than old ten minute rate" time="0.109" classname="SwarmComponent"/>
+  <testcase name="SwarmComponent uses each peer's own presets for low and normal frequencies" time="0.107" classname="SwarmComponent"/>
+  <testcase name="SwarmComponent should render swarm list details and custom components when devices are present" time="0.114" classname="SwarmComponent"/>
+  <testcase name="ModalComponent should create" time="0.002" classname="ModalComponent"/>
+  <testcase name="DropdownComponent should set openUpward to true when space below is insufficient" time="0.005" classname="DropdownComponent"/>
+  <testcase name="DropdownComponent should select option on click" time="0.003" classname="DropdownComponent"/>
+  <testcase name="DropdownComponent should close on Escape" time="0.002" classname="DropdownComponent"/>
+  <testcase name="DropdownComponent should create" time="0.002" classname="DropdownComponent"/>
+  <testcase name="DropdownComponent should toggle open/close on trigger click" time="0.006" classname="DropdownComponent"/>
+  <testcase name="DropdownComponent should return option value or index from trackByOption" time="0.001" classname="DropdownComponent"/>
+  <testcase name="DropdownComponent should navigate options with arrow keys and select with Enter" time="0.002" classname="DropdownComponent"/>
+  <testcase name="WifiIconComponent should create" time="0.001" classname="WifiIconComponent"/>
+  <testcase name="HomeComponent uses the device presets for frequency messages" time="0.162" classname="HomeComponent"/>
+  <testcase name="HomeComponent should create" time="0.027" classname="HomeComponent"/>
+  <testcase name="HomeComponent renders the corrected stale label while preserving raw reasons and counts" time="0.028" classname="HomeComponent"/>
+  <testcase name="HomeComponent stale data and visibility state should reset lastMessageTime and clear stale error when transitioning to visible" time="0.025" classname="HomeComponent stale data and visibility state"/>
+  <testcase name="HomeComponent stale data and visibility state should NOT set stale data error when hidden and last message is old" time="0.02" classname="HomeComponent stale data and visibility state"/>
+  <testcase name="HomeComponent stale data and visibility state should set stale data error when visible and last message is old" time="0.02" classname="HomeComponent stale data and visibility state"/>
+  <testcase name="HomeComponent keeps telemetry and messages live while settings load and after settings fail" time="0.037" classname="HomeComponent"/>
+  <testcase name="HomeComponent should render the dashboard widgets and dropdowns when info is loaded" time="0.018" classname="HomeComponent"/>
+  <testcase name="WifiIconComponent should create" time="0.004" classname="WifiIconComponent"/>
+  <testcase name="TooltipDirective should update tooltip content when appTooltip binding changes while active" time="0.005" classname="TooltipDirective"/>
+  <testcase name="ANSIPipe create an instance" time="0" classname="ANSIPipe"/>
+  <testcase name="ANSIPipe preserves ordinary logs and strips ANSI formatting" time="0" classname="ANSIPipe"/>
+  <testcase name="UpdateComponent getHttpErrorMessage should format HttpErrorResponse with status 0 as network error" time="0.023" classname="UpdateComponent getHttpErrorMessage"/>
+  <testcase name="UpdateComponent getHttpErrorMessage should format HttpErrorResponse with JSON error body containing message" time="0.003" classname="UpdateComponent getHttpErrorMessage"/>
+  <testcase name="UpdateComponent getHttpErrorMessage should return string directly" time="0.002" classname="UpdateComponent getHttpErrorMessage"/>
+  <testcase name="UpdateComponent getHttpErrorMessage should return fallback message for null/undefined/other types" time="0.002" classname="UpdateComponent getHttpErrorMessage"/>
+  <testcase name="UpdateComponent getHttpErrorMessage should append device URI if provided" time="0.003" classname="UpdateComponent getHttpErrorMessage"/>
+  <testcase name="UpdateComponent getHttpErrorMessage should format generic Error object message" time="0.003" classname="UpdateComponent getHttpErrorMessage"/>
+  <testcase name="UpdateComponent getHttpErrorMessage should format HttpErrorResponse with ProgressEvent error body" time="0.002" classname="UpdateComponent getHttpErrorMessage"/>
+  <testcase name="UpdateComponent getHttpErrorMessage should format HttpErrorResponse with string error body" time="0.002" classname="UpdateComponent getHttpErrorMessage"/>
+  <testcase name="UpdateComponent should create" time="0.003" classname="UpdateComponent"/>
+  <testcase name="isFrequencyLow warns about missing or invalid frequency even without metadata" time="0" classname="isFrequencyLow"/>
+  <testcase name="isFrequencyLow accepts frequencies at or above the lowest supplied preset" time="0" classname="isFrequencyLow"/>
+  <testcase name="isFrequencyLow does not guess a threshold for missing, malformed, or empty metadata" time="0" classname="isFrequencyLow"/>
+  <testcase name="isFrequencyLow warns below the lowest supplied preset" time="0" classname="isFrequencyLow"/>
+  <testcase name="ByteSuffixPipe create an instance" time="0" classname="ByteSuffixPipe"/>
+  <testcase name="ScoreboardComponent should create" time="0.006" classname="ScoreboardComponent"/>
+  <testcase name="SatsPipe create an instance" time="0" classname="SatsPipe"/>
+  <testcase name="HeatmapLightnessPipe should calculate correct lightness for perfect ratio" time="0" classname="HeatmapLightnessPipe"/>
+  <testcase name="HeatmapLightnessPipe should handle zero or missing expected hashrate safely" time="0" classname="HeatmapLightnessPipe"/>
+  <testcase name="HeatmapLightnessPipe clamps normalized multi-domain extremes before exponentiation" time="0.001" classname="HeatmapLightnessPipe"/>
+  <testcase name="HeatmapLightnessPipe create an instance" time="0" classname="HeatmapLightnessPipe"/>
+  <testcase name="LogsComponent should create" time="0.007" classname="LogsComponent"/>
+  <testcase name="LogsComponent splits grouped and partial frames into independent lines" time="0.003" classname="LogsComponent"/>
+  <testcase name="LogsComponent uses the current filter per line and bounds displayed rows" time="0.003" classname="LogsComponent"/>
+  <testcase name="DateAgoPipe create an instance" time="0" classname="DateAgoPipe"/>
+  <testcase name="DiffSuffixPipe create an instance" time="0.001" classname="DiffSuffixPipe"/>
+  <testcase name="NetworkComponent should create" time="0.002" classname="NetworkComponent"/>
+  <testcase name="ShareRejectionExplanationService should return explanations for known keys from JSON" time="0.001" classname="ShareRejectionExplanationService"/>
+  <testcase name="ShareRejectionExplanationService normalizes known aliases and preserves all other reasons" time="0.001" classname="ShareRejectionExplanationService"/>
+  <testcase name="ShareRejectionExplanationService should return null for unknown key" time="0.001" classname="ShareRejectionExplanationService"/>
+  <testcase name="GithubUpdateService should be created" time="0.001" classname="GithubUpdateService"/>
+  <testcase name="HashSuffixPipe create an instance" time="0" classname="HashSuffixPipe"/>
+  <testcase name="PoolComponent integrity rejects require-auth SV2 configuration without authority key" time="0.001" classname="PoolComponent integrity"/>
+  <testcase name="PoolComponent integrity cancels a pending deletion when its pool id is reused" time="0.001" classname="PoolComponent integrity"/>
+  <testcase name="PoolComponent integrity preserves custom trust when host changes or TLS URI is pasted" time="0" classname="PoolComponent integrity"/>
+  <testcase name="SystemApiService should be created" time="0" classname="SystemApiService"/>
+  <testcase name="EditComponent should not offer the fixed ST7789 display as a selectable option" time="0.002" classname="EditComponent"/>
+  <testcase name="EditComponent should treat a fixed ST7789 display as non-configurable" time="0.002" classname="EditComponent"/>
+  <testcase name="EditComponent should create" time="0.001" classname="EditComponent"/>
+  <testcase name="LoadingService holds concurrent locks until the last subscription ends" time="0.001" classname="LoadingService"/>
+  <testcase name="LoadingService should be created" time="0" classname="LoadingService"/>
+  <testcase name="SystemComponent should create" time="0.004" classname="SystemComponent"/>
+  <testcase name="LoadingComponent should create" time="0.003" classname="LoadingComponent"/>
+  <testcase name="LocalStorageService should be created" time="0.001" classname="LocalStorageService"/>
+  <testcase name="WifiIconComponent should create" time="0.001" classname="WifiIconComponent"/>
+  <testcase name="AddressPipe create an instance" time="0" classname="AddressPipe"/>
+  <testcase name="AppComponent should create the app" time="0.006" classname="AppComponent"/>
+  <system-out>
+    <![CDATA[Chrome Headless 158.0.0.0 (Linux 0.0.0) WARN: 'NG0956: The configured tracking expression (track by identity) caused re-creation of the entire collection of size 1. This is an expensive operation requiring destruction and subsequent creation of DOM nodes, directives, components etc. Please review the "track expression" and make sure that it uniquely identifies items in a collection. Find more at https://v21.angular.dev/errors/NG0956'
+
+]]>
+  </system-out>
+  <system-err/>
+</testsuite>

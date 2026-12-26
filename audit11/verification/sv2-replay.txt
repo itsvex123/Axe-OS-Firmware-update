@@ -1,0 +1,10 @@
+SV2 post-write ACK single n=128 p50=40000us p99=40000us max=40000us oldest_n=0 oldest_max=0us missing=0
+SV2 post-write ACK batch-last n=128 p50=1500000us p99=1500000us max=1500000us oldest_n=128 oldest_max=2000000us missing=0
+PASS SV2: control traffic with valid work is allowed; control traffic after an unusable new tip expires at the original deadline
+PASS SV2: all eight colliding future IDs, duplicate and unknown activations, passive deadline, batched/replayed/error ACKs, explicit versus transient refusals
+PASS production SV2 failback: authenticated Standard/Extended, same transport/Noise handoff, wrong channel/ID, timeout, close, rejection, cancellation
+SV2 post-write ACK single n=128 p50=40000us p99=40000us max=40000us oldest_n=0 oldest_max=0us missing=0
+SV2 post-write ACK batch-last n=128 p50=1500000us p99=1500000us max=1500000us oldest_n=128 oldest_max=2000000us missing=0
+PASS SV2: control traffic with valid work is allowed; control traffic after an unusable new tip expires at the original deadline
+PASS SV2: all eight colliding future IDs, duplicate and unknown activations, passive deadline, batched/replayed/error ACKs, explicit versus transient refusals
+PASS production SV2 failback: authenticated Standard/Extended, same transport/Noise handoff, wrong channel/ID, timeout, close, rejection, cancellation
