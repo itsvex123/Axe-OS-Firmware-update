@@ -10,6 +10,7 @@ flags=("${HOST_TEST_OPT:--O0}" -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=ad
 gcc -Itools/host-tests/socket-stubs "${flags[@]}" -Icomponents/stratum/include components/stratum/stratum_socket.c tools/host-tests/test_pool_addresses.c -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo -o "$build_dir/pool_addresses"
 gcc "${flags[@]}" -Icomponents/dns_server/include -Imain/http_server tools/host-tests/test_network_validation.c -o "$build_dir/network_validation"
 python3 tools/host-tests/test_http_validation.py
+python3 tools/host-tests/test_wifi_scan.py
 "$build_dir/network_validation"
 "$build_dir/pool_addresses"
 gcc "${flags[@]}" -Itools/host-tests/uart-stubs -Icomponents/asic/include components/asic/bm1370_rx.c components/asic/crc.c tools/host-tests/test_uart_recovery.c -o "$build_dir/uart"
@@ -51,6 +52,8 @@ python3 tools/host-tests/test_pool_settings.py
 python3 tools/host-tests/test_dispatch.py
 python3 tools/host-tests/test_serial_init.py
 python3 tools/host-tests/test_asic_baud.py
+python3 tools/host-tests/test_asic_retry.py
+python3 tools/host-tests/test_boot_overheat.py
 python3 tools/host-tests/test_failback.py
 
 python3 tools/host-tests/test_coordinator.py
@@ -62,3 +65,7 @@ fi
 python3 tools/host-tests/test_gamma_tx.py
 python3 tools/host-tests/test_manual_controls.py
 python3 tools/host-tests/test_voltage_commands.py
+# Independent GitHub QA branch regression suites.
+gcc "${flags[@]}" -fno-sanitize-recover=all -fno-pie -no-pie -Imain/tasks -Icomponents/asic/include -Icomponents/stratum/include tools/host-tests/test_gamma_stress.c -lm -o "$build_dir/gamma_stress"
+"$build_dir/gamma_stress"
+HOST_TEST_OPT="${HOST_TEST_OPT:--O0}" python3 tools/host-tests/test_sender_stress.py

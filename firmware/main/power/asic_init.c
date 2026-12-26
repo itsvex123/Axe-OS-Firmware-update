@@ -81,6 +81,9 @@ uint8_t asic_initialize(GlobalState *GLOBAL_STATE, asic_init_mode_t mode, uint32
 
         ESP_LOGI(TAG, "Detecting ASIC chips... attempt %u/%u", attempt, max_attempts);
         clear_asic_chain_error();
+        // Every reset invalidates the previous PLL command tracker, including
+        // partially completed ramps on a failed probe.
+        GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency = 50.0f;
         chip_count = ASIC_init(GLOBAL_STATE);
 
         if (chip_count > 0) {

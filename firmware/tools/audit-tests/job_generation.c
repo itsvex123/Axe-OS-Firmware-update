@@ -10,6 +10,7 @@
 #include "utils.h"
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
+#define ESP_LOGD(...) ((void)0)
 #define MAX_EXTRANONCE2_LEN 32
 #define MAX_EXTRANONCE2_STR 65
 #define BM1370 1
@@ -49,6 +50,7 @@ static bool generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
     if (!calculate_merkle_root_hash(coinbase_tx_hash, (uint8_t(*)[32])notification->merkle_branches,
                                     notification->n_merkle_branches, merkle_root)) return false;
 
+    if (!v1_work_matches(GLOBAL_STATE, connection_generation)) return false;
     bm_job *next_job = malloc(sizeof(bm_job));
 
     if (next_job == NULL) {
@@ -81,7 +83,8 @@ static bool generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
         !v1_work_matches(GLOBAL_STATE, connection_generation)) {
         // Clean up the job since we're not sending it
         // Note: This job was never stored in active_jobs, so it's safe to free
-        ESP_LOGW(TAG, "ASIC not initialized, skipping job send");
+        if (!GLOBAL_STATE->ASIC_initalized) ESP_LOGW(TAG, "ASIC unavailable during job handoff");
+        else ESP_LOGD(TAG, "Superseded work dropped before UART");
         free(next_job->jobid);
         free(next_job->extranonce2);
         free(next_job);

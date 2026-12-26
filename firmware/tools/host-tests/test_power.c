@@ -19,9 +19,9 @@ int main(void) {
         assert(!pll_get_parameters(bad[i],160,239,&f,&r,&p,&z,&actual));assert(f==1&&r==2&&p==3&&z==4&&actual==525); }
     for(unsigned f=50;f<=1200;f++) {uint8_t fb,r,p,z;float a;assert(pll_get_parameters(f,160,239,&fb,&r,&p,&z,&a));assert(fabsf(a-f)<=2);assert(r&&z&&p>z);}
     GlobalState g={0};g.POWER_MANAGEMENT_MODULE.actual_frequency=100;g.POWER_MANAGEMENT_MODULE.frequency_value=125;
-    calls=0;fail_at=2;do_frequency_transition(&g,program);assert(calls==2&&g.POWER_MANAGEMENT_MODULE.actual_frequency==106.25f);
-    g.POWER_MANAGEMENT_MODULE.frequency_value=107;calls=0;fail_at=1;do_frequency_transition(&g,program);assert(calls==1&&g.POWER_MANAGEMENT_MODULE.actual_frequency==106.25f);
-    g.POWER_MANAGEMENT_MODULE.frequency_value=NAN;calls=0;do_frequency_transition(&g,program);assert(calls==0);
-    g.POWER_MANAGEMENT_MODULE.frequency_value=125;calls=0;fail_at=0;do_frequency_transition(&g,program);assert(g.POWER_MANAGEMENT_MODULE.actual_frequency==125);
+    calls=0;fail_at=2;assert(!do_frequency_transition(&g,program));assert(calls==2&&g.POWER_MANAGEMENT_MODULE.actual_frequency==106.25f);
+    g.POWER_MANAGEMENT_MODULE.frequency_value=107;calls=0;fail_at=1;assert(!do_frequency_transition(&g,program));assert(calls==1&&g.POWER_MANAGEMENT_MODULE.actual_frequency==106.25f);
+    g.POWER_MANAGEMENT_MODULE.frequency_value=NAN;calls=0;assert(!do_frequency_transition(&g,program));assert(calls==0);
+    g.POWER_MANAGEMENT_MODULE.frequency_value=125;calls=0;fail_at=0;assert(do_frequency_transition(&g,program));assert(g.POWER_MANAGEMENT_MODULE.actual_frequency==125);
     puts("PASS: thermal frequency/voltage sweeps, PLL invalid/valid inputs, failed and successful ramps");
 }

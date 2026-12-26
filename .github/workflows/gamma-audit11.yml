@@ -101,6 +101,8 @@ jobs:
           test -f /usr/include/openssl/sha.h
           test -f managed_components/espressif__cjson/cJSON/cJSON.c
           for opt in -O0 -O2; do HOST_TEST_OPT="$opt" timeout 300 bash tools/host-tests/run.sh > "/evidence/host$opt.txt" 2>&1 || { tail -80 "/evidence/host$opt.txt"; exit 1; }; done
+          timeout 300 python tools/audit-tests/run.py > /evidence/legacy-focused.txt 2>&1 || { tail -80 /evidence/legacy-focused.txt; exit 1; }
+          timeout 300 python tools/audit-tests/run_final.py > /evidence/legacy-final.txt 2>&1 || { tail -80 /evidence/legacy-final.txt; exit 1; }
         '
     - name: Build the ESP32-S3 Unity tests and run QEMU
       run: |
@@ -146,7 +148,7 @@ jobs:
         (cd evidence && sha256sum -c ESP-MINER-SHA256.txt)
         cp evidence/esp-miner.bin evidence/ESP-MINER-SHA256.txt .
         mkdir -p audit11/verification
-        cp evidence/image-info.txt evidence/hot-path.txt evidence/size.txt evidence/host-O?.txt evidence/qemu-summary.txt evidence/qemu-uart.log evidence/source-commit.txt evidence/source-tree.txt evidence/idf-image-digest.txt evidence/sv2-replay.txt evidence/axeos-summary.txt evidence/axeos-junit.xml evidence/browser-version.txt evidence/ca-host.txt evidence/ca-image.txt evidence/web-assets.json evidence/npm-lock-sha256.txt evidence/npm-audit-production.json evidence/npm-audit-all.json evidence/firmware-config-sha256.txt audit11/verification/
+        cp evidence/image-info.txt evidence/hot-path.txt evidence/size.txt evidence/host-O?.txt evidence/qemu-summary.txt evidence/qemu-uart.log evidence/source-commit.txt evidence/source-tree.txt evidence/idf-image-digest.txt evidence/sv2-replay.txt evidence/axeos-summary.txt evidence/axeos-junit.xml evidence/browser-version.txt evidence/ca-host.txt evidence/ca-image.txt evidence/web-assets.json evidence/npm-lock-sha256.txt evidence/npm-audit-production.json evidence/npm-audit-all.json evidence/firmware-config-sha256.txt evidence/legacy-focused.txt evidence/legacy-final.txt audit11/verification/
         git config user.name 'github-actions[bot]'
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
         # Replace the candidate marker only after the exact source has passed validation.

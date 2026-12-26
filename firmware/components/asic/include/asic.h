@@ -18,7 +18,7 @@ task_result * ASIC_process_work(GlobalState * GLOBAL_STATE);
 int ASIC_set_max_baud(GlobalState * GLOBAL_STATE);
 bool ASIC_send_work(GlobalState * GLOBAL_STATE, bm_job * next_job);
 bool ASIC_set_version_mask(GlobalState * GLOBAL_STATE, uint32_t mask);
-void ASIC_set_frequency(GlobalState * GLOBAL_STATE);
+bool ASIC_set_frequency(GlobalState * GLOBAL_STATE);
 void ASIC_set_nonce_space(GlobalState * GLOBAL_STATE);
 double ASIC_get_asic_job_frequency_ms(GlobalState * GLOBAL_STATE);
 double ASIC_get_asic_job_frequency_for_mask_ms(GlobalState *state, uint32_t mask);

@@ -17,7 +17,7 @@ typedef int esp_err_t;
 #define ESP_LOG_BUFFER_HEX(...) ((void)0)
 static uint8_t frame[11];
 static int SERIAL_rx(uint8_t *b,int n,int t){(void)t;memcpy(b,frame,n);return n;}
-static void SERIAL_clear_buffer(void){}
+enum { BM1370_RX_SIZE = 11 };
 static uint64_t esp_timer_get_time(void){return 1000000;}
 typedef struct {uint32_t version, slot_sequence;} fake_job;
 typedef struct {pthread_mutex_t valid_jobs_lock;uint8_t valid_jobs[128];struct{fake_job *active_jobs[128];}ASIC_TASK_MODULE;} GlobalState;
@@ -110,46 +110,31 @@ uint8_t crc5(uint8_t *data, uint8_t len) {
 
     return crc;
 }
-esp_err_t receive_work(uint8_t * buffer, int buffer_size, uint64_t *out_timestamp_us)
+bool bm1370_read_result(uint8_t b[BM1370_RX_SIZE], uint64_t *timestamp)
 {
-    int received = SERIAL_rx(buffer, buffer_size, 10000);
-    if (out_timestamp_us) {
-        *out_timestamp_us = esp_timer_get_time();
+    const int size = BM1370_RX_SIZE;
+    int n = SERIAL_rx(b, size, 10000);
+    int64_t now = esp_timer_get_time();
+    int64_t deadline = now + 100000;
+    for (unsigned reads = 0; n > 0 && n <= size; ++reads) {
+        if (n == size && b[0] == 0xaa && b[1] == 0x55 && crc5(b + 2, size - 2) == 0) {
+            *timestamp = now;
+            return true;
+        }
+        if (reads == 3 || now >= deadline) break;
+        // A short initial read may already start with the real preamble.
+        int i = n == size ? 1 : 0;
+        for (; i < n; ++i)
+            if (b[i] == 0xaa && (i + 1 == n || b[i + 1] == 0x55)) break;
+        if (i == n) break; // Leave all unread data for the next call.
+        n -= i;
+        if (i) memmove(b, b + i, n);
+        int bytes = SERIAL_rx(b + n, size - n, (uint16_t)((deadline - now + 999) / 1000));
+        if (bytes <= 0 || bytes > size - n) break;
+        n += bytes;
+        now = esp_timer_get_time();
     }
-
-    if (received < 0) {
-        ESP_LOGE(TAG, "UART error in serial RX");
-        return ESP_FAIL;
-    }
-
-    if (received == 0) {
-        ESP_LOGD(TAG, "UART timeout in serial RX");
-        return ESP_FAIL;
-    }
-
-    if (received != buffer_size) {
-        ESP_LOGE(TAG, "Invalid response length %i", received);
-        ESP_LOG_BUFFER_HEX(TAG, buffer, received);
-        SERIAL_clear_buffer();
-        return ESP_FAIL;
-    }
-
-    uint16_t received_preamble = (buffer[0] << 8) | buffer[1];
-    if (received_preamble != PREAMBLE) {
-        ESP_LOGE(TAG, "Preamble mismatch: got 0x%04x, expected 0x%04x", received_preamble, PREAMBLE);
-        ESP_LOG_BUFFER_HEX(TAG, buffer, received);
-        SERIAL_clear_buffer();
-        return ESP_FAIL;
-    }
-
-    if (crc5(buffer + 2, buffer_size - 2) != 0) {
-        ESP_LOGE(TAG, "Checksum failed on response");
-        ESP_LOG_BUFFER_HEX(TAG, buffer, received);
-        SERIAL_clear_buffer();
-        return ESP_FAIL;
-    }
-
-    return ESP_OK;
+    return false;
 }
 task_result * BM1370_process_work(GlobalState * GLOBAL_STATE)
 {
@@ -157,7 +142,7 @@ task_result * BM1370_process_work(GlobalState * GLOBAL_STATE)
 
     memset(&result, 0, sizeof(task_result));
 
-    if (receive_work((uint8_t *)&asic_result, sizeof(asic_result), &result.timestamp_us) == ESP_FAIL) {
+    if (!bm1370_read_result((uint8_t *)&asic_result, &result.timestamp_us)) {
         return NULL;
     }
 
@@ -214,7 +199,7 @@ int main(void){
   bool found=false;for(unsigned i=0;i<32;i++){frame[10]=i;if(crc5(frame+2,9)==0){found=true;break;}}assert(found);
   task_result *r=BM1370_process_work(&g);
   if(addr==0x4c||(addr>=0x88&&addr<=0x8c)){
-   assert(r&&r->register_type==REGISTER_MAP[addr]&&r->value==0x12345678);valid++;
+   assert(r&&r->register_type==(register_type_t)(addr==0x4c?REGISTER_ERROR_COUNT:addr==0x8c?REGISTER_TOTAL_COUNT:REGISTER_DOMAIN_0_COUNT+addr-0x88)&&r->value==0x12345678);valid++;
   }else{assert(!r);invalid++;}
  }
  assert(valid==6&&invalid==250);

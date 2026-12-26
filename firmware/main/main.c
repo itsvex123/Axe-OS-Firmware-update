@@ -64,6 +64,23 @@ static void cjson_free_psram(void *ptr)
     free(ptr);
 }
 
+// A reset during thermal recovery must not reapply the saved clock/voltage
+// merely because the processor booted. Keep the UI and fan supervisor alive
+// for explicit owner recovery; do not clear the persisted flag here.
+static void boot_hold_interrupted_overheat(GlobalState *state)
+{
+    if (!state->SYSTEM_MODULE.overheat_mode || state->SELF_TEST_MODULE.is_active) return;
+    state->SYSTEM_MODULE.hardware_fault = true;
+    snprintf(state->SYSTEM_MODULE.hardware_fault_msg,
+             sizeof(state->SYSTEM_MODULE.hardware_fault_msg),
+             "Thermal recovery interrupted: cool, reset settings, restart.");
+    if (asic_hold_reset_low() != ESP_OK)
+        ESP_LOGE(TAG, "Unable to assert ASIC reset during interrupted thermal recovery");
+    if (VCORE_is_initialized() && VCORE_set_voltage(state, 0.0f) != ESP_OK)
+        ESP_LOGE(TAG, "Unable to disable regulator during interrupted thermal recovery");
+    ESP_LOGE(TAG, "Interrupted thermal recovery; ASIC held off until owner recovery and restart");
+}
+
 void app_main(void)
 {
     ESP_ERROR_CHECK(heap_caps_register_failed_alloc_callback(heap_alloc_failed_hook));
@@ -164,6 +181,7 @@ void app_main(void)
     }
 
     esp_err_t system_init_ret = SYSTEM_init_peripherals(&GLOBAL_STATE);
+    boot_hold_interrupted_overheat(&GLOBAL_STATE);
     if (system_init_ret == ESP_OK && !GLOBAL_STATE.SELF_TEST_MODULE.is_active) {
         float freq = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
         uint16_t mv = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
@@ -262,6 +280,14 @@ void app_main(void)
     if (system_init_ret == ESP_OK && !GLOBAL_STATE.SYSTEM_MODULE.hardware_fault) {
         if (asic_initialize(&GLOBAL_STATE, ASIC_INIT_COLD_BOOT, 0) == 0) {
             if (!GLOBAL_STATE.SELF_TEST_MODULE.is_active) {
+                GLOBAL_STATE.SYSTEM_MODULE.hardware_fault = true;
+                snprintf(GLOBAL_STATE.SYSTEM_MODULE.hardware_fault_msg,
+                         sizeof(GLOBAL_STATE.SYSTEM_MODULE.hardware_fault_msg),
+                         "ASIC cold-boot initialization failed");
+                // Failed init may leave an energized partially programmed ASIC.
+                asic_hold_reset_low();
+                if (VCORE_is_initialized() && VCORE_set_voltage(&GLOBAL_STATE, 0.0f) != ESP_OK)
+                    ESP_LOGE(TAG, "Failed to turn off regulator after ASIC initialization error");
                 return;
             }
 

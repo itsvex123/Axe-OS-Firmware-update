@@ -64,6 +64,7 @@ prefix='''#include <assert.h>
 #include "utils.h"
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
+#define ESP_LOGD(...) ((void)0)
 #define MAX_EXTRANONCE2_LEN 32
 #define MAX_EXTRANONCE2_STR 65
 #define BM1370 1

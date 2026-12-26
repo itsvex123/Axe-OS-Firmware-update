@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #define SHARE_QUEUE_LENGTH 16
 #define CANDIDATE_QUEUE_LENGTH 4
+#define CANDIDATE_ADMISSION_WAIT_MS 100
 static const char *TAG = "share_sender";
 typedef struct {
     uint8_t kind, en2_len;
@@ -143,6 +144,11 @@ static stratum_v1_transport_guard_t *share_guard(GlobalState *state, const pendi
 // Only the sender mutates these totals. Count final outcomes, never retries.
 static uint32_t discarded_total, failed_total, timeout_total;
 static _Atomic uint32_t admission_failures, candidate_failures;
+void share_sender_note_retired_candidate(void)
+{
+    atomic_fetch_add_explicit(&candidate_failures, 1, memory_order_relaxed);
+    ESP_LOGE(TAG, "Block candidate not submitted: original work generation retired before admission");
+}
 static void note_result(int result)
 {
     if (result == STRATUM_WRITE_DISCARDED) ++discarded_total;
@@ -167,7 +173,10 @@ static int send_pending(GlobalState *state, const pending_share *share, bool can
 {
     stratum_v1_transport_guard_t *guard = share_guard(state, share);
     esp_transport_handle_t transport = stratum_v1_transport_guard_acquire(guard, share->generation);
-    if (!transport) return STRATUM_WRITE_DISCARDED;
+    if (!transport) {
+        if (candidate) ESP_LOGE(TAG, "Block candidate not submitted: original work generation retired");
+        return STRATUM_WRITE_DISCARDED;
+    }
     if (!candidate) {
         // A backed-up socket cannot start an ordinary frame. Leave it parked
         // so a newly queued candidate can take the next send opportunity.
@@ -204,8 +213,10 @@ static int send_pending(GlobalState *state, const pending_share *share, bool can
         state->SYSTEM_MODULE.process_time = (sent - share->timestamp_us) / 1000.0f;
         share_latency_record(share->timestamp_us, sent);
     }
-    if (ret == -1 || (candidate && ret == STRATUM_WRITE_DISCARDED))
-        ESP_LOGW(TAG, "%s expired, unrepresentable, or connection write failed", candidate ? "Candidate" : "Share");
+    if (candidate && ret < 0 && ret != STRATUM_WRITE_DEFERRED)
+        ESP_LOGE(TAG, "Block candidate not submitted: expired, unrepresentable, or connection write failed");
+    else if (ret == -1)
+        ESP_LOGW(TAG, "Share connection write failed");
     return ret;
 }
 
@@ -323,9 +334,15 @@ static bool admit_share(const bm_job *job, const task_result *result, bool block
         if (share.kind == WORK_V2_EXTENDED && hex2bin(job->extranonce2, share.payload.en2, share.en2_len) != share.en2_len) return false;
     }
     if (block_candidate) {
-        // A full normal-share queue must never force a socket write on the
-        // ASIC collector. Explicitly report saturation of the reserved queue.
+        // Only a confirmed network-target candidate may wait briefly for a
+        // reserved slot. Ordinary admission is always nonblocking. The sender
+        // owns the socket; no collector-side transmission can reorder frames.
+        // The full queue has already notified the higher-priority sender.
         bool queued = xQueueSend(candidate_queue, &share, 0) == pdTRUE;
+        if (!queued) {
+            TickType_t wait = pdMS_TO_TICKS(CANDIDATE_ADMISSION_WAIT_MS);
+            queued = xQueueSend(candidate_queue, &share, wait ? wait : 1) == pdTRUE;
+        }
         if (queued) xTaskNotifyGive(sender_handle);
         return queued;
     }
@@ -338,6 +355,9 @@ bool share_sender_enqueue(const bm_job *job, const task_result *result, bool blo
 {
     if (admit_share(job, result, block_candidate)) return true;
     atomic_fetch_add_explicit(&admission_failures, 1, memory_order_relaxed);
-    if (block_candidate) atomic_fetch_add_explicit(&candidate_failures, 1, memory_order_relaxed);
+    if (block_candidate) {
+        atomic_fetch_add_explicit(&candidate_failures, 1, memory_order_relaxed);
+        ESP_LOGE(TAG, "Block candidate admission failed: reserved queue unavailable after bounded wait, or invalid metadata");
+    }
     return false;
 }

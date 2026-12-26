@@ -218,7 +218,7 @@ float BM1370_send_hash_frequency(float target_freq)
     uint8_t postdiv = (((postdiv1 - 1) & 0xf) << 4) | ((postdiv2 - 1) & 0xf);
     uint8_t freqbuf[6] = {0x00, 0x08, vdo_scale, fb_divider, refdiv, postdiv};
 
-    _send_BM1370(TYPE_CMD | GROUP_ALL | CMD_WRITE, freqbuf, 6, BM1370_SERIALTX_DEBUG);
+    if (!_send_BM1370(TYPE_CMD | GROUP_ALL | CMD_WRITE, freqbuf, 6, BM1370_SERIALTX_DEBUG)) return 0.0f;
 
     ESP_LOGI(TAG, "Setting Frequency to %g MHz (%g)", target_freq, frequency);
 
@@ -327,7 +327,7 @@ uint8_t BM1370_init(GlobalState * GLOBAL_STATE)
     asic_init_core_register_delay();
 
     //ramp up the hash frequency
-    do_frequency_transition(GLOBAL_STATE, BM1370_send_hash_frequency);
+    if (!do_frequency_transition(GLOBAL_STATE, BM1370_send_hash_frequency)) return 0;
 
     float frequency = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency;
     int cores = GLOBAL_STATE->DEVICE_CONFIG.family.asic.core_count;

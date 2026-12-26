@@ -45,23 +45,27 @@ static void mining_stop(GlobalState * GLOBAL_STATE)
 {
     ESP_LOGI(TAG, "Stopping mining");
 
-    // Wind frequency down to 50 MHz before cutting power. This also updates
-    // the transition tracker so the ramp starts from 50 MHz on next start,
-    // rather than the stale pre-reset frequency.
+    // Stop job dispatch before touching the clock or cutting power.
+    GLOBAL_STATE->ASIC_initalized = false;
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value = 50;
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate = 0;
 
-    ASIC_set_frequency(GLOBAL_STATE);
-    ASIC_set_nonce_space(GLOBAL_STATE);
+    // A fault or overheat is an emergency: do not spend several seconds
+    // ramping a potentially unsafe clock before disabling the ASIC.
+    if (!GLOBAL_STATE->SYSTEM_MODULE.hardware_fault &&
+        !GLOBAL_STATE->SYSTEM_MODULE.overheat_mode &&
+        !ASIC_set_frequency(GLOBAL_STATE)) {
+        power_latch_fault(GLOBAL_STATE, "ASIC shutdown frequency transition failed");
+    }
 
-    // Cut ASIC power and hold in reset
+    // Assert reset even if the regulator fails, and attempt power-off even
+    // if asserting reset fails. Neither operation constitutes PLL readback.
+    if (asic_hold_reset_low() != ESP_OK) {
+        power_latch_fault(GLOBAL_STATE, "ASIC reset assertion failed");
+    }
     if (VCORE_set_voltage(GLOBAL_STATE, 0.0f) != ESP_OK) {
         power_latch_fault(GLOBAL_STATE, "ASIC power-off command failed");
     }
-    asic_hold_reset_low();
-
-    // Mark uninitialized immediately so tasks stop issuing UART commands
-    GLOBAL_STATE->ASIC_initalized = false;
 
     // Give tasks time to complete any in-progress UART operation
     vTaskDelay(500 / portTICK_PERIOD_MS);
@@ -124,13 +128,17 @@ static float expected_hashrate(GlobalState * GLOBAL_STATE)
     return GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value * GLOBAL_STATE->DEVICE_CONFIG.family.asic.small_core_count * GLOBAL_STATE->DEVICE_CONFIG.family.asic_count / 1000.0;
 }
 
-static void apply_requested_frequency(GlobalState *state, float frequency)
+static bool apply_requested_frequency(GlobalState *state, float frequency)
 {
     ESP_LOGI(TAG, "New ASIC frequency requested: %g MHz", frequency);
     state->POWER_MANAGEMENT_MODULE.frequency_value = frequency;
     state->POWER_MANAGEMENT_MODULE.expected_hashrate = expected_hashrate(state);
-    ASIC_set_frequency(state);
+    if (!ASIC_set_frequency(state)) {
+        power_latch_fault(state, "ASIC frequency change failed");
+        return false;
+    }
     ASIC_set_nonce_space(state);
+    return true;
 }
 
 static void initialize_frequency_at(GlobalState * GLOBAL_STATE, float frequency)
@@ -342,7 +350,16 @@ void POWER_MANAGEMENT_task(void * pvParameters)
         // When reducing both settings, reduce the clock before lowering voltage.
         // Increases still receive their requested voltage before the clock ramp.
         if (asic_frequency < last_asic_frequency) {
-            apply_requested_frequency(GLOBAL_STATE, asic_frequency);
+            if (!apply_requested_frequency(GLOBAL_STATE, asic_frequency)) {
+                mining_stop(GLOBAL_STATE); is_paused = true; continue;
+            }
+            // A successful buffered UART write is not proof the final PLL
+            // command reached the wire. Drain it before reducing VCORE.
+            if (core_voltage < last_core_voltage &&
+                uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(1000)) != ESP_OK) {
+                power_latch_fault(GLOBAL_STATE, "ASIC frequency command drain failed");
+                mining_stop(GLOBAL_STATE); is_paused = true; continue;
+            }
             last_asic_frequency = asic_frequency;
         }
 
@@ -356,7 +373,9 @@ void POWER_MANAGEMENT_task(void * pvParameters)
         }
 
         if (asic_frequency != last_asic_frequency) {
-            apply_requested_frequency(GLOBAL_STATE, asic_frequency);
+            if (!apply_requested_frequency(GLOBAL_STATE, asic_frequency)) {
+                mining_stop(GLOBAL_STATE); is_paused = true; continue;
+            }
             last_asic_frequency = asic_frequency;
         }
 

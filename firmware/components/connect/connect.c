@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdatomic.h>
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -61,15 +62,36 @@ static const char * TAG = "connect";
 static TimerHandle_t ip_acquire_timer = NULL;
 ESP_EVENT_DEFINE_BASE(POOL_WIFI_RETRY);
 static TimerHandle_t retry_timer;
+static StaticTimer_t retry_timer_storage;
+static bool retry_fallback_used; // default event loop owns this flag
 static bool retry_pending;  // default event loop owns this flag
 static void post_wifi_retry(TimerHandle_t timer)
 {
-    if (esp_event_post(POOL_WIFI_RETRY, 0, NULL, 0, 0) != ESP_OK)
-        xTimerReset(timer, 0);
+    if (esp_event_post(POOL_WIFI_RETRY, 0, NULL, 0, 0) != ESP_OK &&
+        xTimerReset(timer, 0) != pdPASS)
+        ESP_LOGE(TAG, "Failed to rearm Wi-Fi retry timer; retry remains pending");
 }
 
-static bool is_scanning = false;
-static uint16_t ap_number = 0;
+static atomic_bool is_scanning = false;
+static void schedule_wifi_retry(void)
+{
+    retry_pending = true;
+    if (!retry_timer)
+        retry_timer = xTimerCreateStatic("wifi-retry", pdMS_TO_TICKS(5000),
+                                         pdFALSE, NULL, post_wifi_retry,
+                                         &retry_timer_storage);
+    if (retry_timer && xTimerReset(retry_timer, 1) == pdPASS) {
+        retry_fallback_used = false;
+    } else if (!retry_fallback_used) {
+        // If timer service is unavailable, try once, not once per failure
+        // event. Prioritize reconnect even if that aborts an admin scan.
+        retry_fallback_used = true;
+        ESP_LOGW(TAG, "Wi-Fi retry timer unavailable; trying once immediately");
+        esp_wifi_connect();
+    } else {
+        ESP_LOGE(TAG, "Wi-Fi retry timer unavailable; retry remains pending");
+    }
+}
 static wifi_ap_record_t ap_info[MAX_AP_COUNT];
 static int s_retry_num = 0;
 static int clients_connected_to_ap = 0;
@@ -326,61 +348,42 @@ esp_err_t get_wifi_current_rssi(int8_t *rssi)
 // Function to scan for available WiFi networks
 esp_err_t wifi_scan(wifi_ap_record_simple_t *ap_records, uint16_t *ap_count)
 {
-    if (is_scanning) {
+    if (atomic_exchange(&is_scanning, true)) {
         ESP_LOGW(TAG, "Scan already in progress");
         return ESP_ERR_INVALID_STATE;
     }
 
-    ESP_LOGI(TAG, "Starting Wi-Fi scan!");
-    is_scanning = true;
-
-    wifi_ap_record_t current_ap_info;
-    if (esp_wifi_sta_get_ap_info(&current_ap_info) != ESP_OK) {
-        ESP_LOGI(TAG, "Forcing disconnect so that we can scan!");
-        esp_wifi_disconnect();
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-    }
-
-     wifi_scan_config_t scan_config = {
-        .ssid = 0,
-        .bssid = 0,
-        .channel = 0,
-        .show_hidden = false
-    };
-
-    esp_err_t err = esp_wifi_scan_start(&scan_config, false);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Wi-Fi scan start failed with error: %s", esp_err_to_name(err));
-        is_scanning = false;
-        return err;
-    }
-
-    uint16_t retries_remaining = 10;
-    while (is_scanning) {
-        retries_remaining--;
-        if (retries_remaining == 0) {
-            is_scanning = false;
-            return ESP_FAIL;
+    // Blocking scan suspends only this caller (the HTTP task); the default
+    // Wi-Fi/IP event loop and mining tasks remain runnable. Never deliberately
+    // disconnect an association or interrupt a connection attempt for a scan.
+    wifi_scan_config_t scan_config = { .show_hidden = false };
+    *ap_count = 0;
+    esp_err_t err = esp_wifi_scan_start(&scan_config, true);
+    if (err == ESP_OK) {
+        // The input count is the actual buffer capacity, not the total
+        // number of discovered APs. The driver frees the complete AP list.
+        uint16_t count = MAX_AP_COUNT;
+        err = esp_wifi_scan_get_ap_records(&count, ap_info);
+        if (err == ESP_OK) {
+            *ap_count = count <= MAX_AP_COUNT ? count : MAX_AP_COUNT;
+            memset(ap_records, 0, (*ap_count) * sizeof(wifi_ap_record_simple_t));
+            for (uint16_t i = 0; i < *ap_count; i++) {
+                memcpy(ap_records[i].ssid, ap_info[i].ssid, sizeof(ap_records[i].ssid));
+                ap_records[i].rssi = ap_info[i].rssi;
+                ap_records[i].authmode = ap_info[i].authmode;
+            }
+        } else {
+            esp_wifi_clear_ap_list();
         }
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
+    } else if (err == ESP_ERR_WIFI_TIMEOUT) {
+        esp_wifi_scan_stop();
+        esp_wifi_clear_ap_list();
     }
 
-    ESP_LOGD(TAG, "Wi-Fi networks found: %d", ap_number);
-    if (ap_number == 0) {
-        ESP_LOGW(TAG, "No Wi-Fi networks found");
-    }
-
-    *ap_count = ap_number;
-    memset(ap_records, 0, (*ap_count) * sizeof(wifi_ap_record_simple_t));
-    for (int i = 0; i < ap_number; i++) {
-        memcpy(ap_records[i].ssid, ap_info[i].ssid, sizeof(ap_records[i].ssid));
-        ap_records[i].rssi = ap_info[i].rssi;
-        ap_records[i].authmode = ap_info[i].authmode;
-    }
-
-    ESP_LOGD(TAG, "Finished Wi-Fi scan!");
-
-    return ESP_OK;
+    atomic_store(&is_scanning, false);
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "Wi-Fi scan failed: %s", esp_err_to_name(err));
+    return err;
 }
 
 static void ip_timeout_callback(TimerHandle_t xTimer)
@@ -398,27 +401,13 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
     GlobalState *GLOBAL_STATE = (GlobalState *)arg;
     if (event_base == POOL_WIFI_RETRY) {
         if (retry_pending && !clients_connected_to_ap) {
-            if (is_scanning) { if (retry_timer) xTimerReset(retry_timer, 0); }
+            if (atomic_load(&is_scanning)) schedule_wifi_retry();
             else { retry_pending = false; if (!wifi_is_connected()) esp_wifi_connect(); }
         }
         return;
     }
     if (event_base == WIFI_EVENT)
     {
-        if (event_id == WIFI_EVENT_SCAN_DONE) {
-            esp_wifi_scan_get_ap_num(&ap_number);
-            ESP_LOGI(TAG, "Wi-Fi Scan Done");
-            if (esp_wifi_scan_get_ap_records(&ap_number, ap_info) != ESP_OK) {
-                ESP_LOGI(TAG, "Failed esp_wifi_scan_get_ap_records");
-            }
-            is_scanning = false;
-        }
-
-        if (is_scanning) {
-            ESP_LOGI(TAG, "Still scanning, ignore wifi event.");
-            return;
-        }
-
         if (event_id == WIFI_EVENT_STA_START) {
             ESP_LOGI(TAG, "Connecting...");
             strcpy(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "Connecting...");
@@ -448,6 +437,7 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
 
             ESP_LOGI(TAG, "Could not connect to '%.*s' [rssi %d]: reason %d", event->ssid_len, event->ssid, event->rssi, event->reason);
             GLOBAL_STATE->SYSTEM_MODULE.is_connected = false;
+            if (ip_acquire_timer != NULL) xTimerStop(ip_acquire_timer, 0);
             if (clients_connected_to_ap > 0) {
                 retry_pending = true;
                 ESP_LOGI(TAG, "Client(s) connected to AP, not retrying...");
@@ -462,17 +452,9 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
 
             // First loss: reconnect immediately. Repeated failures keep the
             // five-second backoff without blocking the default IP event loop.
-            if (s_retry_num++ == 0) esp_wifi_connect();
-            else {
-                retry_pending = true;
-                if (!retry_timer) retry_timer = xTimerCreate("wifi-retry", pdMS_TO_TICKS(5000),
-                                                             pdFALSE, NULL, post_wifi_retry);
-                if (!retry_timer || xTimerReset(retry_timer, 0) != pdPASS) esp_wifi_connect();
-            }
+            if (s_retry_num++ == 0 && !atomic_load(&is_scanning)) esp_wifi_connect();
+            else schedule_wifi_retry();
 
-            if (ip_acquire_timer != NULL) {
-                xTimerStop(ip_acquire_timer, 0);
-            }            
         }
         
         if (event_id == WIFI_EVENT_AP_START) {
@@ -491,9 +473,12 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
         
         if (event_id == WIFI_EVENT_AP_STADISCONNECTED) {
             if (clients_connected_to_ap > 0) clients_connected_to_ap--;
-            if (!clients_connected_to_ap && retry_pending && !is_scanning && !wifi_is_connected()) {
-                retry_pending = false;
-                esp_wifi_connect();
+            if (!clients_connected_to_ap && retry_pending && !wifi_is_connected()) {
+                if (atomic_load(&is_scanning)) schedule_wifi_retry();
+                else {
+                    retry_pending = false;
+                    esp_wifi_connect();
+                }
             }
         }
     }
@@ -504,6 +489,7 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
 
         ESP_LOGI(TAG, "IPv4 Address: %s", GLOBAL_STATE->SYSTEM_MODULE.ip_addr_str);
         s_retry_num = 0;
+        retry_fallback_used = false;
 
         if (ip_acquire_timer != NULL) {
             xTimerStop(ip_acquire_timer, 0);

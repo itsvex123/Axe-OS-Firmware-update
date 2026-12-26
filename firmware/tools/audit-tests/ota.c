@@ -142,7 +142,7 @@ esp_err_t POST_OTA_update(httpd_req_t * req)
     esp_restart();
 
     return ESP_OK;
-}static void reset(void){memset(&state,0,sizeof(state));denied=mode=missing=begin_fail=write_fail=end_fail=boot_fail=abort_count=begin_count=end_count=boot_count=restarts=reset_www=rx_calls=rx_fail=rx_timeout=transient=0;written=0;}
+}static void reset(void){memset(&state,0,sizeof(state));denied=mode=missing=begin_fail=write_fail=end_fail=boot_fail=abort_count=begin_count=end_count=boot_count=restarts=reset_www=rx_calls=rx_fail=rx_timeout=transient=0;written=0;clock_us=read_duration_us=0;ota_locked=false;}
 int main(void){httpd_req_t req={3001};for(int scenario=0;scenario<15;scenario++){reset();req.content_len=3001;
  switch(scenario){case 0:break;case 1:transient=1;break;case 2:rx_fail=1;break;case 3:rx_timeout=1;break;case 4:write_fail=1;break;case 5:begin_fail=1;break;case 6:end_fail=1;break;case 7:boot_fail=1;break;case 8:req.content_len=0;break;case 9:req.content_len=4001;break;case 10:missing=1;break;case 11:denied=1;break;case 12:mode=WIFI_MODE_AP;break;case 13:read_duration_us=30000000;break;case 14:ota_locked=true;break;}
  POST_OTA_update(&req);

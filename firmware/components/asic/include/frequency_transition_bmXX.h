@@ -14,7 +14,7 @@ extern const char *FREQUENCY_TRANSITION_TAG;
  * for different ASIC types.
  * 
  * @param frequency The frequency to set in MHz
- * @return Actual frequency in MHz, or 0 when no valid PLL parameters exist.
+ * @return Actual frequency in MHz, or 0 if PLL parameter selection or command transmission fails.
  */
 typedef float (*set_hash_frequency_fn)(float frequency);
 
@@ -26,7 +26,8 @@ typedef float (*set_hash_frequency_fn)(float frequency);
  * 
  * @param GLOBAL_STATE Pointer to the GlobalState structure
  * @param set_frequency_fn Function pointer to the appropriate ASIC's set_hash_frequency function
+ * @return True only if every required frequency command was transmitted.
  */
-void do_frequency_transition(GlobalState * GLOBAL_STATE, set_hash_frequency_fn set_frequency_fn);
+bool do_frequency_transition(GlobalState * GLOBAL_STATE, set_hash_frequency_fn set_frequency_fn);
 
 #endif // FREQUENCY_TRANSITION_H

@@ -1,0 +1,10 @@
+# Matched host A/B evidence (not physical miner performance)
+
+Baseline Audit 10: 7345d66a93399a6e5ba32ae2721d2205206e7671. Audit 11 implementations use the candidate source in this tree. Both builds use the exact same harness and compiler flags on the same Linux host. Five alternating A10/A11 repetitions, medians reported; noisy scheduling makes individual times variable. The queue test uses GCC -O2, 1,000,000 saturated burst dequeues; log test uses GCC -O2 with ASan/UBSan, 30,000 log reads, 244,808,054 bytes verified identical plus the regression oracle. `host-ab.json` records all measurements. Use `queue_burst.c` with each revision's `firmware/main/work_queue.c`, `-O2 -std=gnu11 -pthread -Ifirmware/tools/host-tests/stubs -Ifirmware/main`. Use the identical Audit 11 `firmware/tools/host-tests/test_log_ring.c` on both revisions' `firmware/main/log_buffer.c`, `-O2 -std=gnu11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -pthread -fno-pie -no-pie -Ifirmware/tools/host-tests/websocket-stubs -Ifirmware/tools/host-tests/stubs -Ifirmware/main/http_server -Ifirmware/main`, `ASAN_OPTIONS=detect_leaks=0`.
+
+- Queue median: 165.22 ns → 118.93 ns (~28% lower), with wide host timing variation.
+- Log ring: 1,023.44 ms → 21.171 ms (~48× faster in this synthetic workload), same byte count. This removes repeated absolute-modulo scanning; not pool RTT or a hashrate gain.
+- Independent Wi-Fi scan mock (150 ms driver work): 1,000.347 ms → 150.172 ms, removing caller polling quantization; no device/RF or pool ACK implication.
+- Imported QA timing and sender tests: Audit 10 and Audit 11 both pass 7,929,856 clock/mask combinations + 100,000 retry/sensor sequences and 80,602 candidate-readiness schedules at O0 and O2 with sanitizers. These are functional regressions, not physical timing measurements.
+
+No native host comparison application or device companion is shipped. The harness and observations are test evidence only. ASIC-to-pool latency, accepted work, stale rate, sustained rate and wall efficiency require matched native logging/measurements at the same profile, environment and pool.

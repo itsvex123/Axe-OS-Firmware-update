@@ -10,7 +10,18 @@ def function(s,name):
   i+=1
  return '\n'.join(line.rstrip() for line in s[start:i].splitlines())
 # All extracted function bodies below come verbatim from the candidate.
-s=(root/'components/asic/bm1370.c').read_text();old=(out/'reference_decoder.c').read_text();old=old.replace(function(old,'BM1370_process_work'),function(s,'BM1370_process_work'));(out/'decoder.c').write_text(old)
+s=(root/'components/asic/bm1370.c').read_text();old=(out/'reference_decoder.c').read_text()
+# Audit11 split the receive routine into a standalone framed UART decoder. Test the
+# actual receiver with the existing exhaustive register-address oracle.
+rx=(root/'components/asic/bm1370_rx.c').read_text()
+old=old.replace('static void SERIAL_clear_buffer(void){}','enum { BM1370_RX_SIZE = 11 };')
+old=old.replace(function(old,'receive_work'),function(rx,'bm1370_read_result'))
+# Use the production register map, while retaining independent expected enums.
+map_pattern=r'static const register_type_t REGISTER_MAP\[\] = \{[^}]+\};'
+old=re.sub(map_pattern,lambda _: re.search(map_pattern,s).group(0),old,count=1)
+old=old.replace('r->register_type==REGISTER_MAP[addr]', 'r->register_type==(register_type_t)(addr==0x4c?REGISTER_ERROR_COUNT:addr==0x8c?REGISTER_TOTAL_COUNT:REGISTER_DOMAIN_0_COUNT+addr-0x88)')
+old=old.replace(function(old,'BM1370_process_work'),function(s,'BM1370_process_work'))
+(out/'decoder.c').write_text(old)
 s=(root/'main/thermal/EMC2101.c').read_text()
 prefix='''#include <stdint.h>
 #include <stdio.h>
@@ -53,21 +64,25 @@ prefix='''#include <stdio.h>
 #define portTICK_PERIOD_MS 1
 #define UART_NUM_1 1
 #define NVS_CONFIG_ASIC_VOLTAGE 1
+#define NVS_CONFIG_ASIC_FREQUENCY 2
+#define ASIC_MIN_FREQUENCY_MHZ 50.0f
 #define ASIC_INIT_RECOVERY 1
-typedef struct {struct{float frequency_value,expected_hashrate;}POWER_MANAGEMENT_MODULE;struct{bool hardware_fault;char hardware_fault_msg[128];}SYSTEM_MODULE;bool ASIC_initalized;}GlobalState;
-static int fail_on,fail_off,init_count,reset_count,off_count,detected;static float requested;
+typedef struct {struct{float frequency_value,expected_hashrate,actual_frequency;}POWER_MANAGEMENT_MODULE;struct{bool hardware_fault,overheat_mode;char hardware_fault_msg[128];}SYSTEM_MODULE;bool ASIC_initalized;struct{struct{struct{int small_core_count;}asic;int asic_count;}family;}DEVICE_CONFIG;}GlobalState;
+static int fail_on,fail_off,fail_clock,fail_reset,clock_count,init_count,reset_count,off_count,detected;static float requested;
 static void SYSTEM_checkpoint_mining_stats(GlobalState*g){assert(!g->ASIC_initalized);}
-static void ASIC_set_frequency(GlobalState*g){(void)g;}static void ASIC_set_nonce_space(GlobalState*g){(void)g;}
+static bool ASIC_set_frequency(GlobalState*g){assert(!g->ASIC_initalized);clock_count++;return !fail_clock;}
 static int VCORE_set_voltage(GlobalState*g,float v){(void)g;requested=v;if(v==0){off_count++;return fail_off?-1:0;}return fail_on?-1:0;}
-static void asic_hold_reset_low(void){reset_count++;}static void vTaskDelay(int n){(void)n;}static void uart_flush(int n){(void)n;}
+static int asic_hold_reset_low(void){reset_count++;return fail_reset?-1:ESP_OK;}static void vTaskDelay(int n){(void)n;}static void uart_flush(int n){(void)n;}
 static uint16_t nvs_config_get_u16(int n){(void)n;return 1150;}
 
-static void POWER_MANAGEMENT_init_frequency(GlobalState*g){g->POWER_MANAGEMENT_MODULE.frequency_value=650;}
+static float nvs_config_get_float(int n){(void)n;return 650;}
+static void suffixString(uint64_t val,char *buf,size_t cap,int digits){(void)val;(void)digits;if(cap)buf[0]=0;}
+static void initialize_frequency_at(GlobalState *state,float frequency);
 static uint8_t asic_initialize(GlobalState*g,int mode,int delay){(void)mode;(void)delay;init_count++;g->ASIC_initalized=detected>0;return detected;}
 '''
 prefix += "\n#include <math.h>\n#define MD_FAULT 11\n\n"
-body='\n'.join(function(s,n) for n in ['power_latch_fault','mining_stop','mining_start'])
-(out/'power_transition.c').write_text(prefix+body+'''int main(void){GlobalState g={0};detected=1;assert(mining_start(&g)==1&&g.ASIC_initalized&&!g.SYSTEM_MODULE.hardware_fault);assert(g.POWER_MANAGEMENT_MODULE.frequency_value==650);fail_on=1;assert(!mining_start(&g));assert(init_count==1&&off_count==1&&!g.ASIC_initalized&&g.SYSTEM_MODULE.hardware_fault);assert(strstr(g.SYSTEM_MODULE.hardware_fault_msg,"restore"));memset(&g,0,sizeof(g));fail_on=0;detected=0;assert(!mining_start(&g));assert(init_count==2&&off_count==2&&reset_count==2&&g.SYSTEM_MODULE.hardware_fault);assert(strstr(g.SYSTEM_MODULE.hardware_fault_msg,"restart"));memset(&g,0,sizeof(g));fail_off=1;g.ASIC_initalized=true;mining_stop(&g);assert(g.SYSTEM_MODULE.hardware_fault&&!g.ASIC_initalized&&reset_count==3&&g.POWER_MANAGEMENT_MODULE.expected_hashrate==0);puts("PASS power restore failure blocks init, failed init powers off, failed off command latches fault and holds reset");}''')
+body='\n'.join(function(s,n) for n in ['power_latch_fault','mining_stop','mining_start_at','mining_start','expected_hashrate','initialize_frequency_at'])
+(out/'power_transition.c').write_text(prefix+body+'''int main(void){GlobalState g={0};detected=1;assert(mining_start_at(&g,1150,NAN)==0&&g.SYSTEM_MODULE.hardware_fault&&!init_count&&!off_count);memset(&g,0,sizeof(g));assert(mining_start(&g)==1&&g.ASIC_initalized&&!g.SYSTEM_MODULE.hardware_fault);assert(g.POWER_MANAGEMENT_MODULE.frequency_value==650);fail_on=1;assert(!mining_start(&g));assert(init_count==1&&off_count==1&&!g.ASIC_initalized&&g.SYSTEM_MODULE.hardware_fault);assert(strstr(g.SYSTEM_MODULE.hardware_fault_msg,"restore"));memset(&g,0,sizeof(g));fail_on=0;detected=0;assert(!mining_start(&g));assert(init_count==2&&off_count==2&&reset_count==2&&g.SYSTEM_MODULE.hardware_fault);assert(strstr(g.SYSTEM_MODULE.hardware_fault_msg,"restart"));memset(&g,0,sizeof(g));fail_off=1;g.ASIC_initalized=true;mining_stop(&g);assert(g.SYSTEM_MODULE.hardware_fault&&!g.ASIC_initalized&&reset_count==3&&g.POWER_MANAGEMENT_MODULE.expected_hashrate==0);fail_off=0;memset(&g,0,sizeof(g));g.ASIC_initalized=true;g.SYSTEM_MODULE.overheat_mode=true;int prior_clocks=clock_count;mining_stop(&g);assert(clock_count==prior_clocks&&!g.ASIC_initalized&&off_count==4&&reset_count==4);memset(&g,0,sizeof(g));fail_reset=1;g.ASIC_initalized=true;mining_stop(&g);assert(g.SYSTEM_MODULE.hardware_fault&&!g.ASIC_initalized&&off_count==5&&reset_count==5);memset(&g,0,sizeof(g));fail_reset=0;fail_clock=1;g.ASIC_initalized=true;mining_stop(&g);assert(g.SYSTEM_MODULE.hardware_fault&&!g.ASIC_initalized&&off_count==6&&reset_count==6);puts("PASS invalid settings, failed voltage/init/off/reset/clock and overheat bypass of clock ramp");}''')
 # Parser with real cJSON and explicit failure injection only in production-owned allocations.
 s=(root/'components/stratum/stratum_api.c').read_text();u=(root/'components/stratum/utils.c').read_text()
 prefix='''#include <assert.h>

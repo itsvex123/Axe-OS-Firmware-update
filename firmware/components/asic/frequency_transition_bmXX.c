@@ -21,7 +21,7 @@ static bool apply_frequency(GlobalState *state, set_hash_frequency_fn set_freque
     return true;
 }
 
-void do_frequency_transition(GlobalState * GLOBAL_STATE, set_hash_frequency_fn set_frequency_fn)
+bool do_frequency_transition(GlobalState * GLOBAL_STATE, set_hash_frequency_fn set_frequency_fn)
 {
     float target_frequency = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value;
     float current_frequency = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency;
@@ -29,17 +29,16 @@ void do_frequency_transition(GlobalState * GLOBAL_STATE, set_hash_frequency_fn s
     if (!isfinite(target_frequency) || target_frequency <= 0 || target_frequency > UINT16_MAX ||
         !isfinite(current_frequency) || current_frequency <= 0 || current_frequency > UINT16_MAX) {
         ESP_LOGE(TAG, "Invalid frequency transition from %g to %g MHz", current_frequency, target_frequency);
-        return;
+        return false;
     }
 
     if (fabs(current_frequency - target_frequency) < EPSILON) {
-        return;
+        return true;
     }
 
     if (fabs(target_frequency - current_frequency) < STEP_SIZE) {
         current_frequency = target_frequency;
-        apply_frequency(GLOBAL_STATE, set_frequency_fn, current_frequency);
-        return;
+        return apply_frequency(GLOBAL_STATE, set_frequency_fn, current_frequency);
     }
 
     ESP_LOGI(TAG, "Ramping up frequency from %g MHz to %g MHz", current_frequency, target_frequency);
@@ -56,7 +55,7 @@ void do_frequency_transition(GlobalState * GLOBAL_STATE, set_hash_frequency_fn s
 
             current_frequency = current_step * STEP_SIZE;
             if (!apply_frequency(GLOBAL_STATE, set_frequency_fn, current_frequency)) {
-                return;
+                return false;
             }
             
             vTaskDelay(100 / portTICK_PERIOD_MS);
@@ -66,9 +65,10 @@ void do_frequency_transition(GlobalState * GLOBAL_STATE, set_hash_frequency_fn s
     if (fabs(current_frequency - target_frequency) > EPSILON) {
         current_frequency = target_frequency;
         if (!apply_frequency(GLOBAL_STATE, set_frequency_fn, current_frequency)) {
-            return;
+            return false;
         }
     }
     
     ESP_LOGI(TAG, "Successfully transitioned to %g MHz", target_frequency);
+    return true;
 }

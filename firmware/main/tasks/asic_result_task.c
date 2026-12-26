@@ -83,12 +83,15 @@ void ASIC_result_task(void *pvParameters)
             continue;
         }
         bm_job *active_job = &active_job_snapshot;
+        bool current = true;
         if (!GLOBAL_STATE->SELF_TEST_MODULE.is_active) {
-            bool current = active_job->work_kind == WORK_V1
+            current = active_job->work_kind == WORK_V1
                 ? stratum_v1_transport_guard_job_matches(&GLOBAL_STATE->v1_transport_guard, active_job->v1_connection_generation)
                 : stratum_v1_transport_guard_job_matches(&GLOBAL_STATE->v2_transport_guard, active_job->v2_connection_generation);
-            if (!current) { share_sender_classifying(false); continue; }
         }
+        // Even after the original work epoch expires, classify a complete
+        // snapshot once so a network-target result is never lost silently.
+        // Never remap that result onto a newer job/channel.
         uint8_t hash[32];
         if (!test_nonce_hash(active_job, asic_result->nonce, asic_result->rolled_version, hash)) {
             share_sender_classifying(false);
@@ -104,6 +107,11 @@ void ASIC_result_task(void *pvParameters)
             block_target_valid = mining_target_from_compact(cached_nbits, block_target);
         }
         bool block_candidate = block_target_valid && mining_hash_meets_target(hash, block_target);
+        if (!current) {
+            if (block_candidate) share_sender_note_retired_candidate();
+            share_sender_classifying(false);
+            continue;
+        }
         if (block_candidate || mining_hash_meets_target(hash, active_job->pool_target)) {
             if (!share_sender_enqueue(active_job, asic_result, block_candidate))
                 ESP_LOGE(TAG, "Share queue full or serialization failed; share not submitted");

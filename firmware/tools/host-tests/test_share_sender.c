@@ -17,6 +17,10 @@ static void (*run_sender)(void*);
 static void *sender_arg;
 static jmp_buf done;
 static int sends, notified, order[64], bits[64], counts[64], relaxed, check_rollback;
+static unsigned candidate_waits, error_logs;
+static const char *last_error;
+void test_log_error(const char *message) {error_logs++;last_error=message;}
+static bool drain_on_wait;
 static GlobalState state;
 static bm_job job;
 static task_result result;
@@ -31,7 +35,12 @@ QueueHandle_t xQueueCreateStatic(unsigned count,unsigned size,uint8_t *storage,S
  (void)control;mock_queue *q=calloc(1,sizeof *q);q->cap=count;q->size=size;q->storage=storage;return q;
 }
 BaseType_t xQueueSend(QueueHandle_t q,const void *item,TickType_t wait) {
- assert(wait==0);if(q->count==q->cap)return 0;
+ if(wait) {
+  assert(wait==100 && q->cap==4 && q->count==q->cap);
+  candidate_waits++;
+  if(drain_on_wait) {drain_on_wait=false;if(!setjmp(done))run_sender(sender_arg);}
+ }
+ if(q->count==q->cap)return 0;
  memcpy(q->storage+((q->head+q->count)%q->cap)*q->size,item,q->size);q->count++;return pdTRUE;
 }
 BaseType_t xQueueReceive(QueueHandle_t q,void *item,TickType_t wait) {
@@ -122,7 +131,8 @@ int main(void) {
  assert(!share_sender_enqueue(&job,&result,false));
  for(int i=0;i<4;i++){result.nonce=100+i;assert(share_sender_enqueue(&job,&result,true));}
  assert(!share_sender_enqueue(&job,&result,true));
- assert(sends==0 && notified==20);
+ assert(sends==0 && notified==20 && candidate_waits==1);
+ assert(error_logs==1 && strstr(last_error,"admission failed"));
  if(!setjmp(done))run_sender(sender_arg);
  assert(sends==20);
  for(int i=0;i<4;i++)assert(order[i]==100+i);
@@ -177,10 +187,29 @@ int main(void) {
  assert(!share_sender_try_handoff(&state,false));
  if(!setjmp(done))run_sender(sender_arg);
  assert(sends==45&&order[28]==2&&order[29]==200);
+ // Simulate the consumer gaining CPU while the fifth candidate waits.
+ // A second ordinary admission remains nonblocking even when exhausted.
+ for(int i=0;i<4;i++){result.nonce=400+i;assert(share_sender_enqueue(&job,&result,true));}
+ result.nonce=404;drain_on_wait=true;assert(share_sender_enqueue(&job,&result,true));
+ assert(candidate_waits==2 && sends==49);
+ if(!setjmp(done))run_sender(sender_arg);
+ assert(sends==50);
+ for(int i=0;i<5;i++)assert(order[45+i]==400+i);
  job.work_kind=WORK_V2_EXTENDED;job.jobid="42";job.v2_connection_generation=active_generation;
  result.nonce=301;assert(share_sender_enqueue(&job,&result,false));
  result.nonce=300;assert(share_sender_enqueue(&job,&result,true));
  if(!setjmp(done))run_sender(sender_arg);
+ assert(v2_sent==2 && v2_acquired==2 && v2_released==2);
+ // A retired generation may never be replayed on a successor connection.
+ assert(share_sender_enqueue(&job,&result,true)); ++active_generation;
+ if(!setjmp(done))run_sender(sender_arg);
+ assert(v2_sent==2 && v2_acquired==2 && v2_released==2);
+ assert(error_logs==2 && strstr(last_error,"original work generation retired"));
+ // A complete stale ASIC snapshot may still yield a network-target hash.
+ // Classify it, report the loss before admission, and do not send stale work.
+ assert(mining_hash_meets_target(genesis,target));
+ share_sender_note_retired_candidate();
+ assert(error_logs==3 && strstr(last_error,"retired before admission"));
  assert(v2_sent==2 && v2_acquired==2 && v2_released==2);
  puts("PASS sender: priority under backpressure and before frame start, bounded queue, live BIP310 framing, no producer socket writes");
  return 0;
